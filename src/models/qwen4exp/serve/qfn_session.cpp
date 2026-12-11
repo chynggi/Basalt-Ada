@@ -385,15 +385,20 @@ Result QfnSession::copy_logits(int row, float* out) {
 }
 
 Result QfnSession::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
+    return resample_row_mthr(row, allow_mask, bias, nullptr, token);
+}
+
+Result QfnSession::resample_row_mthr(int row, const uint32_t* allow_mask, const float* bias,
+                                     const basalt::kernels::MthrSpec* mthr, int32_t& token) {
     const size_t n_words = allow_mask != nullptr ? ((size_t) e_.n_vocab + 31u) / 32u : 0u;
     if (solo_now()) {
         std::string err;
-        if (!e_.ver.resample_row(row, e_.solo_pos_, allow_mask, n_words, bias, token, err)) return {Status::Error, err};
+        if (!e_.ver.resample_row_mthr(row, e_.solo_pos_, allow_mask, n_words, bias, mthr, token, err)) return {Status::Error, err};
         return {};
     }
     if (row < 0 || row >= rows_) return {Status::Error, "qwen4exp: a draw outside the slot's window"};
     std::string err;
-    if (!e_.ver.resample_row(r0_ + row, pos0_, allow_mask, n_words, bias, token, err)) return {Status::Error, err};
+    if (!e_.ver.resample_row_mthr(r0_ + row, pos0_, allow_mask, n_words, bias, mthr, token, err)) return {Status::Error, err};
     e_.win_out[r0_ + row] = token;
     return {};
 }
