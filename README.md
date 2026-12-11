@@ -1,3 +1,15 @@
+> [!NOTE]
+> **Personal Fork (`chynggi/Basalt-Ada`)**
+>
+> - **Upstream Credits**: Built on [Basalt](https://github.com/jesdga95/basalt) (by [jesdga95](https://github.com/jesdga95)) and [Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) (by [KurrynDev13](https://github.com/KurrynDev13)), with cross-script output control adapted from [Burntgogi/qwen4-35B-lang-output](https://github.com/Burntgogi/qwen4-35B-lang-output) (Apache-2.0) and Unicode UCD 17.0 (Unicode License v3).
+> - **Added in this fork**:
+>   - **UTF-8 Byte-Level DFA Language Output Policy (16 UCD 17.0 Profiles)**: Zero-weight-change cross-script leak prevention (`ko`, `ko-cjk`, `en`, `de`, `fr`, `es`, `pl`, `vi`, `sr-Latn`, `ru`, `uk`, `sr-Cyrl`, `ru-strict-script`, `ja`, `zh-Hans`, `zh-Hant`) with zero GPU overhead on unhit tokens.
+>   - **GPU Margin-Aware MTHR + Sentinel Guard**: Vectorized CUDA resampling kernel (`resample_row_mthr`) that boosts valid target-script logits when forbidden scripts decisively win, without modifying `head_logits_`.
+>   - **Phase 2 `CH_TOOL` Channel Separation**: Allows foreign-script code/file edits inside `<tool_call>…</tool_call>` while blocking EOS-in-TOOL and keeping visible replies leak-free.
+>   - **`.q4lp` Table Compiler & Server Auto-Router**: `tools/compile_q4lp.py` + `basalt-q4lp` to compile `.q4lp` tables directly from `.basalt` packs, with `--lang-policy-dir`, `--lang-profile`, `--lang-mthr`, `--lang-margin` CLI/config flags and per-request API overrides.
+
+---
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-ada-lockup-dark.png"><img src="assets/basalt-ada-lockup-light.png" alt="Basalt-Ada" width="460"></picture></p>
 
 **Basalt-Ada** is the NVIDIA Ada Lovelace (`sm_89`) fork of [Basalt](https://github.com/jesdga95/basalt), rebased on upstream v0.7.2+. It is a local 3-tier inference engine (VRAM, system RAM, and NVMe SSD) for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, and **GLM-5.3-Flash**. It runs on RTX 40-series GPUs (`sm_89`) on Windows x64 and Linux x86-64, with optional multi-GPU peer, split, and pool modes. The built-in server speaks the OpenAI and Anthropic APIs.
