@@ -80,8 +80,9 @@ public:
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
 
     std::unique_ptr<program::CommonOptions> make_options() const override { return std::make_unique<Options>(); }
-    bool parse_flag(const std::string& name, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        return qwen4exp::parse_flag(name, args, static_cast<Options&>(o), code);
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions& o,
+                    int& code) const override {
+        return qwen4exp::apply_flag(row, value, args, static_cast<Options&>(o), code);
     }
     // the pack's drafter runs in windows of 8 unless --spec says otherwise (resolve_model_options)
     int planned_spec(const program::CommonOptions& o) const override {
@@ -89,6 +90,7 @@ public:
         core::ModelFile file;
         std::string err;
         if (o.model.empty() || !file.open(o.model, err)) return 0;
+        (void) file.load_meta(err);
         core::ModelSources srcs;
         core::model_sources(file, srcs);
         return !srcs.dflash2.empty() || (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) ? 8 : 0;
