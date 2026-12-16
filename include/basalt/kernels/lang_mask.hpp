@@ -16,18 +16,22 @@ namespace basalt::kernels {
 /// Host-side MTHR specification passed into resample_row_mthr().
 struct MthrSpec {
     const uint32_t* target_bits = nullptr;  // host packed bitset [(n_vocab + 31) / 32] of target-script tokens
-    uint64_t target_key = 0;                // stable cache key to skip redundant H2D upload
+    const uint32_t* visible_bits = nullptr; // host packed bitset of non-empty NORMAL/BYTE tokens (same layout); only these
+                                            // count toward max_forbid, so control/special tokens never trigger MTHR
+    uint64_t target_key = 0;                // stable cache key (both bitsets) to skip redundant H2D upload
     float delta = 0.0f;                     // +delta logit boost when max_forbid > max_valid + margin
     float margin = 0.5f;                    // margin threshold
 };
 
 /// Launches Pass 1 (stats over src_logits + d_allow_mask) and Pass 2 (copy src_logits -> dst_logits with
 /// conditional +delta boost on allowed target-script tokens when max_forbid > max_valid + margin).
+/// `d_visible_bits` (nullable) restricts max_forbid to visible text tokens. A non-finite or negative delta never boosts,
+/// and a boosted logit saturates at FLT_MAX.
 /// `d_stats` must point to 4 device ints initialized via `init_lang_mthr_stats()` (and auto-reset by Pass 3).
 /// All pointers except `stream` are device pointers.
 void launch_lang_mthr_row(const float* src_logits, float* dst_logits, int n_vocab,
                           const uint32_t* d_allow_mask, const uint32_t* d_target_bits,
-                          int* d_stats, float delta, float margin, void* stream);
+                          const uint32_t* d_visible_bits, int* d_stats, float delta, float margin, void* stream);
 
 /// Initializes the 4-int device stats buffer `[nonfinite=0, has_valid=0, max_valid=-inf, max_forbid=-inf]`.
 void init_lang_mthr_stats(int* d_stats, void* stream);

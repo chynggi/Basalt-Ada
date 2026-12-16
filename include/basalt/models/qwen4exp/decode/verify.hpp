@@ -668,6 +668,7 @@ private:
     uint32_t* row_mask_device_ = nullptr;   ///< resample_row's packed allow bitmask
     float* mthr_logits_device_ = nullptr;   ///< resample_row_mthr's 1-row boosted logits scratch (leaves head_logits_ intact)
     uint32_t* mthr_target_device_ = nullptr;///< cached L2-resident target-script bitset for MTHR
+    uint32_t* mthr_visible_device_ = nullptr;///< cached visible-text-token bitset (max_forbid domain) for MTHR
     uint64_t mthr_target_key_ = 0;          ///< cache key of mthr_target_device_
     int* mthr_stats_device_ = nullptr;      ///< 4-int GPU stats [nonfinite, has_valid, max_valid_ord, max_forbid_ord]
     float* lp_buf_ = nullptr;            ///< row_logprobs: its scratch, kLogprobStride floats a row, then the picks

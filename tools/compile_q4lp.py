@@ -53,17 +53,20 @@ class ProfileSpec:
     allow_kana_base: bool = False
     allow_cyrl_base: bool = False
     allow_tech_symbols: bool = True
+    ascii_latin_only: bool = False          # Latin script only as ASCII (no accented Latin leaking into ko/ja/zh/ru text)
+    version: str = "q4lp-profile-v4"
 
 
 PROFILES: dict[str, ProfileSpec] = {
-    "ko": ProfileSpec("ko", frozenset(("Hang", "Latn")), allow_cjk_punct=True),
-    "ko-cjk": ProfileSpec("ko-cjk", frozenset(("Hang", "Hani", "Hira", "Kana", "Latn")), allow_cjk_punct=True, allow_kana_base=True),
+    "ko": ProfileSpec("ko", frozenset(("Hang", "Latn")), allow_cjk_punct=True, ascii_latin_only=True),
+    "ko-cjk": ProfileSpec("ko-cjk", frozenset(("Hang", "Hani", "Hira", "Kana", "Latn")), allow_cjk_punct=True, allow_kana_base=True,
+                          ascii_latin_only=True),
     **{k: ProfileSpec(k, frozenset(("Latn",))) for k in ("en", "de", "fr", "es", "pl", "vi", "sr-Latn")},
-    **{k: ProfileSpec(k, frozenset(("Cyrl", "Latn")), allow_cyrl_base=True) for k in ("ru", "uk", "sr-Cyrl")},
+    **{k: ProfileSpec(k, frozenset(("Cyrl", "Latn")), allow_cyrl_base=True, ascii_latin_only=True) for k in ("ru", "uk", "sr-Cyrl")},
     "ru-strict-script": ProfileSpec("ru-strict-script", frozenset(("Cyrl",)), allow_cyrl_base=True),
-    "ja": ProfileSpec("ja", frozenset(("Hani", "Hira", "Kana", "Latn")), allow_cjk_punct=True, allow_kana_base=True),
-    "zh-Hans": ProfileSpec("zh-Hans", frozenset(("Hani", "Latn")), allow_cjk_punct=True),
-    "zh-Hant": ProfileSpec("zh-Hant", frozenset(("Hani", "Bopo", "Latn")), allow_cjk_punct=True),
+    "ja": ProfileSpec("ja", frozenset(("Hani", "Hira", "Kana", "Latn")), allow_cjk_punct=True, allow_kana_base=True, ascii_latin_only=True),
+    "zh-Hans": ProfileSpec("zh-Hans", frozenset(("Hani", "Latn")), allow_cjk_punct=True, ascii_latin_only=True),
+    "zh-Hant": ProfileSpec("zh-Hant", frozenset(("Hani", "Bopo", "Latn")), allow_cjk_punct=True, ascii_latin_only=True),
 }
 
 
@@ -159,6 +162,9 @@ def build_cp_class_table(profile_name: str, ucd_db) -> tuple[np.ndarray, int]:
 
     for cp in _KANA_ONLY_COMB:
         cls[cp] = CP_COMB_KANA if spec.allow_kana_base else CP_FORBIDDEN
+    if spec.ascii_latin_only:
+        latn_id = codes.index("Latn")
+        cls[0x80:][sc_id[0x80:] == latn_id] = CP_FORBIDDEN
     if spec.allow_tech_symbols:
         cls[_TECH_SYMBOLS] = CP_BASE_GENERAL
     cls[_EMOJI_JOIN_COMB] = CP_COMB_GENERAL
@@ -223,6 +229,9 @@ def load_pack_vocab(model_path: Path, explicit_eos: list[int] | None):
         )
     if not eos_ids:
         raise ValueError("could not auto-detect EOS token IDs; pass --eos id1,id2")
+    bad = [e for e in eos_ids if not (0 <= e < n_vocab) or tok_types_list[e] not in (3, 4)]
+    if bad:   # the engine's loader refuses an EOS that is not a control/user-defined token
+        raise ValueError(f"EOS ids {bad} are not control or user-defined tokens")
     return n_vocab, eos_ids, offsets, all_bytes, tok_types
 
 

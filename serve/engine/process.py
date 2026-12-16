@@ -803,6 +803,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         lt = sampling.get("lang_tool")
         if isinstance(lt, str) and lt and " " not in lt:
             lpk += f" lang_tool={lt}"
+        lth = sampling.get("lang_think")
+        if isinstance(lth, str) and lth and " " not in lth:
+            lpk += f" lang_think={lth}"
         return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
             + gram + gp + rk + sfk + lpk + logprobs_key(sampling.get(LOGPROBS_KEY))
 

@@ -32,7 +32,8 @@ __global__ void lang_mthr_init_stats_kernel(int* __restrict__ stats) {
 // Pass 1: Read-only vectorized float4 scan of src_logits under 1-bit allow_mask.
 // Computes nonfinite, has_valid, max_valid_ord, max_forbid_ord via warp + block reduction.
 __global__ void lang_mthr_stats_kernel(const float* __restrict__ src_logits, int n_vocab,
-                                       const uint32_t* __restrict__ allow_mask, int* __restrict__ stats) {
+                                       const uint32_t* __restrict__ allow_mask,
+                                       const uint32_t* __restrict__ visible_bits, int* __restrict__ stats) {
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
     const float ninf = __int_as_float(0xff800000u);
@@ -42,7 +43,7 @@ __global__ void lang_mthr_stats_kernel(const float* __restrict__ src_logits, int
     float local_mv = ninf;
     float local_mf = ninf;
 
-    auto process_lane = [&](float val, bool ok) {
+    auto process_lane = [&](float val, bool ok, bool is_vis) {
         if (ok) {
             if (isnan(val) || (isinf(val) && val > 0.0f)) {
                 local_nf = 1;
@@ -51,7 +52,7 @@ __global__ void lang_mthr_stats_kernel(const float* __restrict__ src_logits, int
                 if (val > local_mv) local_mv = val;
             }
         } else {
-            if (!isnan(val) && !isinf(val) && val > local_mf) local_mf = val;
+            if (is_vis && !isnan(val) && !isinf(val) && val > local_mf) local_mf = val;
         }
     };
 
@@ -62,6 +63,7 @@ __global__ void lang_mthr_stats_kernel(const float* __restrict__ src_logits, int
         for (int q = tid; q < n_vec4; q += stride) {
             const int v = q << 2;
             const uint32_t m4 = (allow_mask[v >> 5] >> (v & 31)) & 0xFu;
+            const uint32_t nb4 = visible_bits ? ((visible_bits[v >> 5] >> (v & 31)) & 0xFu) : 0xFu;
             const float4 val = l4[q];
             if (m4 == 0xFu) {
                 const float arr[4] = {val.x, val.y, val.z, val.w};
@@ -75,27 +77,31 @@ __global__ void lang_mthr_stats_kernel(const float* __restrict__ src_logits, int
                     }
                 }
             } else if (m4 == 0u) {
-                const float arr[4] = {val.x, val.y, val.z, val.w};
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const float x = arr[k];
-                    if (!isnan(x) && !isinf(x) && x > local_mf) local_mf = x;
+                if (nb4) {
+                    const float arr[4] = {val.x, val.y, val.z, val.w};
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const float x = arr[k];
+                        if (((nb4 >> k) & 1u) && !isnan(x) && !isinf(x) && x > local_mf) local_mf = x;
+                    }
                 }
             } else {
-                process_lane(val.x, (m4 & 1u) != 0u);
-                process_lane(val.y, (m4 & 2u) != 0u);
-                process_lane(val.z, (m4 & 4u) != 0u);
-                process_lane(val.w, (m4 & 8u) != 0u);
+                process_lane(val.x, (m4 & 1u) != 0u, (nb4 & 1u) != 0u);
+                process_lane(val.y, (m4 & 2u) != 0u, (nb4 & 2u) != 0u);
+                process_lane(val.z, (m4 & 4u) != 0u, (nb4 & 4u) != 0u);
+                process_lane(val.w, (m4 & 8u) != 0u, (nb4 & 8u) != 0u);
             }
         }
         for (int v = (n_vec4 << 2) + tid; v < n_vocab; v += stride) {
             const bool ok = ((allow_mask[v >> 5] >> (v & 31)) & 1u) != 0u;
-            process_lane(src_logits[v], ok);
+            const bool is_vis = !visible_bits || (((visible_bits[v >> 5] >> (v & 31)) & 1u) != 0u);
+            process_lane(src_logits[v], ok, is_vis);
         }
     } else {
         for (int v = tid; v < n_vocab; v += stride) {
             const bool ok = ((allow_mask[v >> 5] >> (v & 31)) & 1u) != 0u;
-            process_lane(src_logits[v], ok);
+            const bool is_vis = !visible_bits || (((visible_bits[v >> 5] >> (v & 31)) & 1u) != 0u);
+            process_lane(src_logits[v], ok, is_vis);
         }
     }
 
@@ -151,7 +157,8 @@ __global__ void lang_mthr_boost_copy_kernel(const float* __restrict__ src_logits
                                             float delta, float margin) {
     const float mv = ordered_int_to_float(stats[2]);
     const float mf = ordered_int_to_float(stats[3]);
-    const bool boost = (delta > 0.0f && target_bits != nullptr && (mf > mv + margin));
+    const bool boost = (isfinite(delta) && delta > 0.0f && target_bits != nullptr && (mf > mv + margin));
+    constexpr float kFmax = 3.402823466e+38f;
 
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
@@ -169,10 +176,10 @@ __global__ void lang_mthr_boost_copy_kernel(const float* __restrict__ src_logits
                 const int sh = v & 31;
                 const uint32_t t4 = ((allow_mask[w] & target_bits[w]) >> sh) & 0xFu;
                 if (t4) {
-                    if ((t4 & 1u) && isfinite(val.x)) val.x += delta;
-                    if ((t4 & 2u) && isfinite(val.y)) val.y += delta;
-                    if ((t4 & 4u) && isfinite(val.z)) val.z += delta;
-                    if ((t4 & 8u) && isfinite(val.w)) val.w += delta;
+                    if ((t4 & 1u) && isfinite(val.x)) val.x = fminf(val.x + delta, kFmax);
+                    if ((t4 & 2u) && isfinite(val.y)) val.y = fminf(val.y + delta, kFmax);
+                    if ((t4 & 4u) && isfinite(val.z)) val.z = fminf(val.z + delta, kFmax);
+                    if ((t4 & 8u) && isfinite(val.w)) val.w = fminf(val.w + delta, kFmax);
                 }
             }
             d4[q] = val;
@@ -181,7 +188,7 @@ __global__ void lang_mthr_boost_copy_kernel(const float* __restrict__ src_logits
             float x = src_logits[v];
             if (boost && isfinite(x)) {
                 const uint32_t bit = ((allow_mask[v >> 5] & target_bits[v >> 5]) >> (v & 31)) & 1u;
-                if (bit) x += delta;
+                if (bit) x = fminf(x + delta, kFmax);
             }
             dst_logits[v] = x;
         }
@@ -190,7 +197,7 @@ __global__ void lang_mthr_boost_copy_kernel(const float* __restrict__ src_logits
             float x = src_logits[v];
             if (boost && isfinite(x)) {
                 const uint32_t bit = ((allow_mask[v >> 5] & target_bits[v >> 5]) >> (v & 31)) & 1u;
-                if (bit) x += delta;
+                if (bit) x = fminf(x + delta, kFmax);
             }
             dst_logits[v] = x;
         }
@@ -216,12 +223,12 @@ void init_lang_mthr_stats(int* d_stats, void* stream) {
 
 void launch_lang_mthr_row(const float* src_logits, float* dst_logits, int n_vocab,
                           const uint32_t* d_allow_mask, const uint32_t* d_target_bits,
-                          int* d_stats, float delta, float margin, void* stream) {
+                          const uint32_t* d_visible_bits, int* d_stats, float delta, float margin, void* stream) {
     cudaStream_t s = static_cast<cudaStream_t>(stream);
     constexpr int kThreads = 256;
     const int blocks = ((n_vocab + 3) / 4 + kThreads - 1) / kThreads;
     const int grid = blocks < 128 ? (blocks > 0 ? blocks : 1) : 128;
-    lang_mthr_stats_kernel<<<grid, kThreads, 0, s>>>(src_logits, n_vocab, d_allow_mask, d_stats);
+    lang_mthr_stats_kernel<<<grid, kThreads, 0, s>>>(src_logits, n_vocab, d_allow_mask, d_visible_bits, d_stats);
     lang_mthr_boost_copy_kernel<<<grid, kThreads, 0, s>>>(src_logits, dst_logits, n_vocab, d_allow_mask,
                                                           d_target_bits, d_stats, delta, margin);
 }

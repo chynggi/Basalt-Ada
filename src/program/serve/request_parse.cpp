@@ -70,6 +70,7 @@ Flow Request::parse() {
     float req_lang_margin = runtime_.o.lang_margin;
     std::string req_lang_allow_csv;
     std::string req_lang_tool_csv;
+    std::string req_lang_think_csv;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
         for (;;) {
@@ -96,6 +97,7 @@ Flow Request::parse() {
             else if (key == "lang_margin") req_lang_margin = fv;
             else if (key == "lang_allow") req_lang_allow_csv = tok.substr(eq + 1);
             else if (key == "lang_tool") req_lang_tool_csv = tok.substr(eq + 1);
+            else if (key == "lang_think") req_lang_think_csv = tok.substr(eq + 1);
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
@@ -308,11 +310,27 @@ Flow Request::parse() {
             if (!req_lang_allow_csv.empty())
                 basalt::program::parse_lang_allow_csv(req_lang_allow_csv, (uint32_t) runtime_.n_vocab, allow_ids);
             basalt::program::LangToolTokens tool_toks{};
-            if (!req_lang_tool_csv.empty())
-                basalt::program::parse_lang_tool_csv(req_lang_tool_csv, (uint32_t) runtime_.n_vocab, tool_toks);
+            if (!req_lang_tool_csv.empty() &&
+                !basalt::program::parse_lang_tool_csv(req_lang_tool_csv, (uint32_t) runtime_.n_vocab, tool_toks)) {
+                std::printf("ERR lang_tool: invalid open,close[,protected] params\n");
+                return Flow::next;
+            }
+            basalt::program::LangThinkTokens think_toks{};
+            bool start_in_think = false;
+            if (!req_lang_think_csv.empty() &&
+                !basalt::program::parse_lang_think_csv(req_lang_think_csv, (uint32_t) runtime_.n_vocab, think_toks,
+                                                       start_in_think)) {
+                std::printf("ERR lang_think: invalid open,close[,start] params\n");
+                return Flow::next;
+            }
+            // The reply's starting channel comes from the prompt's current assistant turn (a template that opens
+            // <think> starts in CHAN_THINK); `start` forces CHAN_THINK when the template's opener is not in the ids.
+            basalt::program::LangChannel start = basalt::program::detect_turn_initial_channel(
+                ids.data(), ids.size(), tool_toks, think_toks, runtime_.o.turn_token);
+            if (start_in_think && start == basalt::program::LangChannel::vis) start = basalt::program::LangChannel::think;
             const float delta = (std::isfinite(req_lang_mthr) && req_lang_mthr >= 0.0f) ? req_lang_mthr : 0.0f;
             const float margin = std::isfinite(req_lang_margin) ? req_lang_margin : 0.5f;
-            lang_guard.begin(std::move(pol), delta, margin, std::move(allow_ids), tool_toks);
+            lang_guard.begin(std::move(pol), delta, margin, allow_ids, tool_toks, think_toks, start);
         }
     }
     if (lang_guard.on) {

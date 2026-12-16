@@ -38,6 +38,8 @@ static CompiledPolicy make_tiny_ko_policy() {
     // 5: "<|im_end|>" (EOS, type 3)
     // 6: "<tool_call>" (control, type 3)
     // 7: "</tool_call>" (control, type 3)
+    // 8: "<think>" (control, type 3)
+    // 9: "</think>" (control, type 3)
     const std::vector<std::string> pieces = {
         "a",
         "\xED\x99",
@@ -47,8 +49,10 @@ static CompiledPolicy make_tiny_ko_policy() {
         "",
         "",
         "",
+        "",
+        "",
     };
-    const std::vector<uint8_t> types = {1, 1, 1, 1, 1, 3, 3, 3};
+    const std::vector<uint8_t> types = {1, 1, 1, 1, 1, 3, 3, 3, 3, 3};
     std::vector<uint32_t> offs = {0};
     std::vector<uint8_t> bytes;
     for (const auto& s : pieces) {
@@ -56,7 +60,7 @@ static CompiledPolicy make_tiny_ko_policy() {
         offs.push_back((uint32_t) bytes.size());
     }
     const uint32_t eos[] = {5};
-    return CompiledPolicy::compile(dfa, 8, offs.data(), bytes.data(), types.data(), eos, 1);
+    return CompiledPolicy::compile(dfa, 10, offs.data(), bytes.data(), types.data(), eos, 1);
 }
 
 static void test_dfa_and_ch_tool() {
@@ -65,7 +69,7 @@ static void test_dfa_and_ch_tool() {
     auto blob = pol0.serialize();
     auto pol = std::make_shared<CompiledPolicy>(CompiledPolicy::deserialize(blob.data(), blob.size()));
 
-    assert(pol->vocab_size == 8);
+    assert(pol->vocab_size == 10);
     assert(pol->is_allowed(0, 0, 5));   // "a" allowed at root
     assert(pol->is_allowed(0, 1, 5));   // Hangul 2-byte prefix allowed when rem >= 1
     assert(!pol->is_allowed(0, 1, 0));  // Hangul 2-byte prefix forbidden when rem == 0 (cannot close!)
@@ -89,7 +93,8 @@ static void test_dfa_and_ch_tool() {
     // CH_TOOL channel separation test via LangPolicyGuard::check_window
     LangPolicyGuard guard;
     LangToolTokens tool{6, 7};
-    guard.begin(pol, 2.0f, 0.5f, {6, 7}, tool);
+    guard.begin(pol, 2.0f, 0.5f, {6, 7}, tool, LangThinkTokens{}, LangChannel::vis);
+    assert(guard.extra_allow.empty());   // channel controls never pass as lang_allow
     std::vector<int64_t> eos_ids = {5};
     std::string err;
 
@@ -145,7 +150,104 @@ static void test_dfa_and_ch_tool() {
         },
         err);
     assert(ok && tool_mthr_suppressed && win3[1] == 7 && guard.chan == LangChannel::vis);
+
+    // A corrupted blob is refused (checksum), and so is a tampered header.
+    {
+        auto bad = blob;
+        bad[bad.size() / 2] ^= 0x5Au;
+        bool threw = false;
+        try { (void) CompiledPolicy::deserialize(bad.data(), bad.size()); } catch (const std::exception&) { threw = true; }
+        assert(threw);
+        bad = blob;
+        bad[38] = 1;   // the header's reserved field
+        threw = false;
+        try { (void) CompiledPolicy::deserialize(bad.data(), bad.size()); } catch (const std::exception&) { threw = true; }
+        assert(threw);
+    }
     std::printf("test_dfa_and_ch_tool: PASS\n");
+}
+
+static void test_think_and_protected_tool() {
+    auto pol = std::make_shared<CompiledPolicy>(make_tiny_ko_policy());
+    const std::vector<int64_t> eos_ids = {5};
+    std::string err;
+    LangToolTokens tool{6, 7};
+    LangThinkTokens think{8, 9};
+
+    // The prompt's current turn opened <think> and did not close it: the reply starts in CHAN_THINK.
+    const int64_t prompt[] = {100, 0, 100, 4, 8};
+    assert(detect_turn_initial_channel(prompt, 5, tool, think, 100) == LangChannel::think);
+    const int64_t closed[] = {100, 8, 0, 9, 4};
+    assert(detect_turn_initial_channel(closed, 5, tool, think, 100) == LangChannel::vis);
+
+    // CHAN_THINK: Han passes, </think> returns to CHAN_VIS, where Han is a hit again (no MTHR inside think).
+    LangPolicyGuard guard;
+    guard.begin(pol, 2.0f, 0.5f, {}, tool, think, LangChannel::think);
+    assert(guard.chan == LangChannel::think);
+    int32_t win[3] = {3, 9, 3};
+    int emit_a = 2, a = 2;
+    bool hit = false;
+    bool ok = guard.check_window(
+        win, 0, emit_a, a, 10, eos_ids,
+        [&](int miss, const uint32_t* mask, size_t, const basalt::kernels::MthrSpec* mthr, int32_t& tok) {
+            assert(miss == 2);
+            assert(((mask[0] >> 3) & 1u) == 0u);   // Han masked in CHAN_VIS
+            assert(((mask[0] >> 9) & 1u) == 0u);   // a stray </think> is not allowed in CHAN_VIS
+            assert(mthr != nullptr);
+            hit = true;
+            tok = 4;
+            return true;
+        },
+        err);
+    assert(ok && hit && win[2] == 4 && guard.chan == LangChannel::vis);
+
+    // CHAN_THINK: </think> mid-scalar is refused; EOS inside think is refused.
+    guard.begin(pol, 2.0f, 0.5f, {}, tool, think, LangChannel::think);
+    int32_t win_t[2] = {1, 9};   // Hangul prefix, then </think> before the scalar completes
+    emit_a = 1;
+    a = 1;
+    hit = false;
+    ok = guard.check_window(
+        win_t, 0, emit_a, a, 10, eos_ids,
+        [&](int miss, const uint32_t* mask, size_t, const basalt::kernels::MthrSpec* mthr, int32_t& tok) {
+            assert(miss == 1 && mthr == nullptr);
+            assert(((mask[0] >> 9) & 1u) == 0u);   // </think> blocked mid-scalar
+            assert(((mask[0] >> 5) & 1u) == 0u);   // EOS blocked in think
+            assert(((mask[0] >> 2) & 1u) == 1u);   // the continuation byte completes the scalar
+            hit = true;
+            tok = 2;
+            return true;
+        },
+        err);
+    assert(ok && hit && guard.chan == LangChannel::think && guard.think_utf8 == UTF8_ST_ROOT);
+
+    // Protected CH_TOOL (tool_policy=ascii_plus_target): Han inside the body is a hit, MTHR stays off.
+    LangToolTokens ptool{6, 7, true};
+    LangToolTokens parsed{};
+    assert(parse_lang_tool_csv("6,7,1", 10, parsed) && parsed.protect_body);
+    assert(!parse_lang_tool_csv("6,7,2", 10, parsed));
+    bool start = false;
+    LangThinkTokens pthink{};
+    assert(parse_lang_think_csv("8,9,1", 10, pthink, start) && start);
+    assert(!parse_lang_think_csv("8,9,0,1", 10, pthink, start));
+    guard.begin(pol, 2.0f, 0.5f, {}, ptool, LangThinkTokens{}, LangChannel::vis);
+    int32_t win_p[3] = {6, 3, 7};
+    emit_a = 2;
+    a = 2;
+    hit = false;
+    ok = guard.check_window(
+        win_p, 0, emit_a, a, 10, eos_ids,
+        [&](int miss, const uint32_t* mask, size_t, const basalt::kernels::MthrSpec* mthr, int32_t& tok) {
+            assert(miss == 1 && mthr == nullptr);
+            assert(((mask[0] >> 3) & 1u) == 0u);   // Han refused in the protected body
+            assert(((mask[0] >> 7) & 1u) == 1u);   // </tool_call> at a root
+            hit = true;
+            tok = 4;
+            return true;
+        },
+        err);
+    assert(ok && hit && win_p[1] == 4 && guard.chan == LangChannel::tool);
+    std::printf("test_think_and_protected_tool: PASS\n");
 }
 
 static void test_gpu_mthr_and_sentinel() {
@@ -184,7 +286,7 @@ static void test_gpu_mthr_and_sentinel() {
     assert(cudaMemcpyAsync(d_target, h_target.data(), n_words * sizeof(uint32_t), cudaMemcpyHostToDevice, st) == cudaSuccess);
 
     // Case 1: max_forbid (12.0) > max_valid (8.0) + margin (0.5) -> MTHR fires! Token 30 boosted to 9.0 -> wins!
-    basalt::kernels::launch_lang_mthr_row(d_src, d_dst, V, d_mask, d_target, d_stats, 2.0f, 0.5f, st);
+    basalt::kernels::launch_lang_mthr_row(d_src, d_dst, V, d_mask, d_target, nullptr, d_stats, 2.0f, 0.5f, st);
     basalt::kernels::SamplerParams sp{};
     sp.greedy = true;
     sp.temperature = 0.0f;
@@ -205,7 +307,7 @@ static void test_gpu_mthr_and_sentinel() {
     // Case 2: max_forbid (8.2) <= max_valid (8.0) + margin (0.5) -> MTHR does NOT fire! Token 20 (8.0) stays winner!
     h_logits[10] = 8.2f;
     assert(cudaMemcpyAsync(d_src, h_logits.data(), V * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess);
-    basalt::kernels::launch_lang_mthr_row(d_src, d_dst, V, d_mask, d_target, d_stats, 2.0f, 0.5f, st);
+    basalt::kernels::launch_lang_mthr_row(d_src, d_dst, V, d_mask, d_target, nullptr, d_stats, 2.0f, 0.5f, st);
     basalt::kernels::sample_tokens(d_dst, 1, V, nullptr, 0, sp, d_out, st);
     basalt::kernels::launch_lang_sentinel_guard(d_out, d_stats, st);
     assert(cudaMemcpyAsync(&h_out, d_out, sizeof(int), cudaMemcpyDeviceToHost, st) == cudaSuccess);
@@ -215,7 +317,7 @@ static void test_gpu_mthr_and_sentinel() {
     // Case 3: Empty support (all mask bits 0) -> sentinel -1 (never leaks token 0!)
     std::fill(h_mask.begin(), h_mask.end(), 0u);
     assert(cudaMemcpyAsync(d_mask, h_mask.data(), n_words * sizeof(uint32_t), cudaMemcpyHostToDevice, st) == cudaSuccess);
-    basalt::kernels::launch_lang_mthr_row(d_src, d_dst, V, d_mask, d_target, d_stats, 2.0f, 0.5f, st);
+    basalt::kernels::launch_lang_mthr_row(d_src, d_dst, V, d_mask, d_target, nullptr, d_stats, 2.0f, 0.5f, st);
     basalt::kernels::sample_tokens(d_dst, 1, V, nullptr, 0, sp, d_out, st);
     basalt::kernels::launch_lang_sentinel_guard(d_out, d_stats, st);
     assert(cudaMemcpyAsync(&h_out, d_out, sizeof(int), cudaMemcpyDeviceToHost, st) == cudaSuccess);
@@ -227,7 +329,7 @@ static void test_gpu_mthr_and_sentinel() {
     h_logits[20] = std::numeric_limits<float>::quiet_NaN();
     assert(cudaMemcpyAsync(d_mask, h_mask.data(), n_words * sizeof(uint32_t), cudaMemcpyHostToDevice, st) == cudaSuccess);
     assert(cudaMemcpyAsync(d_src, h_logits.data(), V * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess);
-    basalt::kernels::launch_lang_mthr_row(d_src, d_dst, V, d_mask, d_target, d_stats, 2.0f, 0.5f, st);
+    basalt::kernels::launch_lang_mthr_row(d_src, d_dst, V, d_mask, d_target, nullptr, d_stats, 2.0f, 0.5f, st);
     basalt::kernels::sample_tokens(d_dst, 1, V, nullptr, 0, sp, d_out, st);
     basalt::kernels::launch_lang_sentinel_guard(d_out, d_stats, st);
     assert(cudaMemcpyAsync(&h_out, d_out, sizeof(int), cudaMemcpyDeviceToHost, st) == cudaSuccess);
@@ -246,6 +348,7 @@ static void test_gpu_mthr_and_sentinel() {
 
 int main() {
     test_dfa_and_ch_tool();
+    test_think_and_protected_tool();
     test_gpu_mthr_and_sentinel();
     return 0;
 }

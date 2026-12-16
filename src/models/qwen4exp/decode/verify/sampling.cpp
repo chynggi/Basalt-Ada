@@ -8,6 +8,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include <cmath>
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
@@ -165,7 +166,8 @@ bool Verifier::resample_row_mthr(int t, int64_t pos0, const uint32_t* allow_mask
     if (bias != nullptr) sp.logit_bias = row_bias_device_;
 
     const float* sample_logits = head_logits_ + (size_t) t * (size_t) n_vocab_;
-    const bool use_mthr = (mthr != nullptr && allow_mask != nullptr && mthr->target_bits != nullptr && mthr->delta > 0.0f);
+    const bool use_mthr = (mthr != nullptr && allow_mask != nullptr && mthr->target_bits != nullptr &&
+                           std::isfinite(mthr->delta) && mthr->delta > 0.0f);
     if (use_mthr) {
         const size_t mask_bytes = want_words * sizeof(uint32_t);
         const size_t logit_bytes = (size_t) n_vocab_ * sizeof(float);
@@ -184,16 +186,24 @@ bool Verifier::resample_row_mthr(int t, int64_t pos0, const uint32_t* allow_mask
             err = "resample_row_mthr: failed to allocate MTHR target bitset";
             return false;
         }
+        if (mthr->visible_bits != nullptr && !mthr_visible_device_ &&
+            cudaMalloc((void**) &mthr_visible_device_, mask_bytes) != cudaSuccess) {
+            err = "resample_row_mthr: failed to allocate MTHR visible-token bitset";
+            return false;
+        }
         if (mthr_target_key_ != mthr->target_key || mthr->target_key == 0) {
-            if (cudaMemcpyAsync(mthr_target_device_, mthr->target_bits, mask_bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-                err = "resample_row_mthr: failed to upload MTHR target bitset";
+            if (cudaMemcpyAsync(mthr_target_device_, mthr->target_bits, mask_bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+                (mthr->visible_bits != nullptr &&
+                 cudaMemcpyAsync(mthr_visible_device_, mthr->visible_bits, mask_bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess)) {
+                err = "resample_row_mthr: failed to upload MTHR bitsets";
                 return false;
             }
             mthr_target_key_ = mthr->target_key;
         }
         basalt::kernels::launch_lang_mthr_row(sample_logits, mthr_logits_device_, (int) n_vocab_,
-                                              row_mask_device_, mthr_target_device_, mthr_stats_device_,
-                                              mthr->delta, mthr->margin, cs_);
+                                              row_mask_device_, mthr_target_device_,
+                                              mthr->visible_bits != nullptr ? mthr_visible_device_ : nullptr,
+                                              mthr_stats_device_, mthr->delta, mthr->margin, cs_);
         sample_logits = mthr_logits_device_;
     }
 

@@ -6,6 +6,7 @@
 >   - **UTF-8 Byte-Level DFA Language Output Policy (16 UCD 17.0 Profiles)**: Zero-weight-change cross-script leak prevention (`ko`, `ko-cjk`, `en`, `de`, `fr`, `es`, `pl`, `vi`, `sr-Latn`, `ru`, `uk`, `sr-Cyrl`, `ru-strict-script`, `ja`, `zh-Hans`, `zh-Hant`) with zero GPU overhead on unhit tokens.
 >   - **GPU Margin-Aware MTHR + Sentinel Guard**: Vectorized CUDA resampling kernel (`resample_row_mthr`) that boosts valid target-script logits when forbidden scripts decisively win, without modifying `head_logits_`.
 >   - **Phase 2 `CH_TOOL` Channel Separation**: Allows foreign-script code/file edits inside `<tool_call>…</tool_call>` while blocking EOS-in-TOOL and keeping visible replies leak-free.
+>   - **`CHAN_THINK` + protected `CH_TOOL` (synced with qwen4-35B-lang-output v0.4.1)**: reasoning inside `<think>…</think>` may use any script under strict UTF-8 (the reply's channel is detected from the prompt's current turn), `lang_tool_policy: "ascii_plus_target"` applies the `ko` profile inside tool calls, `q4lp-profile-v4` keeps accented Latin out of `ko`/`ja`/`zh`/`ru` replies, and the `.q4lp` loader validates every section before allocating.
 >   - **`.q4lp` Table Compiler & Server Auto-Router**: `tools/compile_q4lp.py` + `basalt-q4lp` to compile `.q4lp` tables directly from `.basalt` packs, with `--lang-policy-dir`, `--lang-profile`, `--lang-mthr`, `--lang-margin` CLI/config flags and per-request API overrides.
 
 ---

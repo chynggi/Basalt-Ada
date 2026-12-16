@@ -27,6 +27,10 @@ namespace q4lp {
 
 constexpr uint16_t INVALID_STATE = 0xFFFFu;
 constexpr uint16_t DIST_INF = 0xFFFFu;
+constexpr size_t MAX_Q4LP_BLOB_BYTES = 256u * 1024u * 1024u;
+constexpr uint32_t MAX_Q4LP_VOCAB = 2000000u;
+constexpr uint32_t MAX_Q4LP_EDGES = 16000000u;
+constexpr uint32_t MAX_Q4LP_TOK_BYTES = 128u * 1024u * 1024u;
 constexpr uint8_t CP_FORBIDDEN = 0, CP_NEUTRAL = 1, CP_BASE_GENERAL = 2, CP_BASE_KANA = 3,
                   CP_BASE_CYRL = 4, CP_COMB_GENERAL = 5, CP_COMB_KANA = 6, CP_COMB_CYRL = 7;
 
@@ -166,13 +170,28 @@ private:
     std::unordered_map<std::string, std::shared_ptr<const q4lp::CompiledPolicy>> policies_;
 };
 
-/// Channel separation state for Phase 2 CH_TOOL pass-through.
+/// Output channels (qwen4-35B-lang-output v0.4): CHAN_VIS runs the profile DFA, CHAN_TOOL passes `<tool_call>` bodies
+/// through (or, protected, runs the DFA inside them), CHAN_THINK lets reasoning use any script under strict UTF-8.
 enum class LangChannel : uint8_t {
     vis = 0,
     tool = 1,
+    think = 2,
 };
 
+/// `<tool_call>` / `</tool_call>` ids. protect_body (lang_tool's third field `1`, tool_policy=ascii_plus_target)
+/// applies the profile DFA inside the body; otherwise any visible text passes.
 struct LangToolTokens {
+    uint32_t open_id = UINT32_MAX;
+    uint32_t close_id = UINT32_MAX;
+    bool protect_body = false;
+
+    inline bool enabled() const noexcept {
+        return open_id != UINT32_MAX && close_id != UINT32_MAX && open_id != close_id;
+    }
+};
+
+/// `<think>` / `</think>` ids for CHAN_THINK.
+struct LangThinkTokens {
     uint32_t open_id = UINT32_MAX;
     uint32_t close_id = UINT32_MAX;
 
@@ -181,36 +200,122 @@ struct LangToolTokens {
     }
 };
 
+// RFC 3629 strict UTF-8 byte-completion DFA (states 0..7; 0 = scalar boundary, 0xFF = invalid).
+constexpr uint8_t UTF8_ST_ROOT = 0;
+constexpr uint8_t UTF8_ST_INVALID = 0xFFu;
+
+inline uint8_t utf8_step_byte(uint8_t st, uint8_t b) noexcept {
+    switch (st) {
+        case 0:
+            if (b < 0x80u) return 0;
+            if (b >= 0xC2u && b <= 0xDFu) return 1;
+            if (b == 0xE0u) return 4;
+            if ((b >= 0xE1u && b <= 0xECu) || (b >= 0xEEu && b <= 0xEFu)) return 2;
+            if (b == 0xEDu) return 5;
+            if (b == 0xF0u) return 6;
+            if (b >= 0xF1u && b <= 0xF3u) return 3;
+            if (b == 0xF4u) return 7;
+            return UTF8_ST_INVALID;
+        case 1: return (b >= 0x80u && b <= 0xBFu) ? 0 : UTF8_ST_INVALID;
+        case 2: return (b >= 0x80u && b <= 0xBFu) ? 1 : UTF8_ST_INVALID;
+        case 3: return (b >= 0x80u && b <= 0xBFu) ? 2 : UTF8_ST_INVALID;
+        case 4: return (b >= 0xA0u && b <= 0xBFu) ? 1 : UTF8_ST_INVALID;
+        case 5: return (b >= 0x80u && b <= 0x9Fu) ? 1 : UTF8_ST_INVALID;
+        case 6: return (b >= 0x90u && b <= 0xBFu) ? 2 : UTF8_ST_INVALID;
+        case 7: return (b >= 0x80u && b <= 0x8Fu) ? 2 : UTF8_ST_INVALID;
+        default: return UTF8_ST_INVALID;
+    }
+}
+
+inline uint8_t utf8_step_bytes(uint8_t st, const uint8_t* data, size_t len) noexcept {
+    for (size_t i = 0; i < len && st != UTF8_ST_INVALID; ++i) st = utf8_step_byte(st, data[i]);
+    return st;
+}
+
+/// Non-empty NORMAL/BYTE token: the only tokens that carry visible text.
+inline bool is_visible_text_token(const q4lp::CompiledPolicy& pol, uint32_t tok) noexcept {
+    if (tok >= pol.vocab_size) return false;
+    const uint8_t tt = pol.tok_types[tok];
+    return (tt == 1 || tt == 6) && (pol.tok_offsets[tok + 1] > pol.tok_offsets[tok]);
+}
+
+/// Strict ROOT->ROOT check for lang_allow tokens: visible, non-EOS, not a channel control, a complete UTF-8 sequence.
+inline bool is_valid_extra_allow_token(const q4lp::CompiledPolicy& pol, uint32_t tok, const LangToolTokens& tool,
+                                       const LangThinkTokens& think) noexcept {
+    if (tok >= pol.vocab_size || pol.is_eos_flag[tok]) return false;
+    if (tool.enabled() && (tok == tool.open_id || tok == tool.close_id)) return false;
+    if (think.enabled() && (tok == think.open_id || tok == think.close_id)) return false;
+    if (!is_visible_text_token(pol, tok)) return false;
+    const uint32_t b0 = pol.tok_offsets[tok];
+    const uint32_t b1 = pol.tok_offsets[tok + 1];
+    return utf8_step_bytes(UTF8_ST_ROOT, pol.tok_bytes.data() + b0, size_t(b1 - b0)) == UTF8_ST_ROOT;
+}
+
 /// Parses comma-separated token IDs (up to 64 unique IDs < vocab_size).
 void parse_lang_allow_csv(const std::string& csv, uint32_t vocab_size, std::vector<uint32_t>& out);
 
-/// Parses `open_id,close_id` for CH_TOOL channel separation.
+/// Parses `open,close` or `open,close,0|1` (third field: protect_body) for CH_TOOL.
 bool parse_lang_tool_csv(const std::string& csv, uint32_t vocab_size, LangToolTokens& out) noexcept;
 
-/// Single source of truth for CH_TOOL token admissibility:
-/// - Never permits EOS (unclosed <tool_call> falls back to visible text).
-/// - Never permits nested <tool_call> opener.
-/// - On final remaining budget token (rem_after == 0), ONLY permits </tool_call> closer.
-/// - Otherwise permits </tool_call> and all normal/byte text tokens (any script).
+/// Parses `open,close` or `open,close,start` for CHAN_THINK; further (retired) fields must be 0.
+bool parse_lang_think_csv(const std::string& csv, uint32_t vocab_size, LangThinkTokens& out,
+                          bool& start_in_think) noexcept;
+
+/// Drops a tool or think config whose ids are out of range, EOS, or collide with the other channel's.
+void sanitize_lang_channels(const q4lp::CompiledPolicy& pol, LangToolTokens& tool, LangThinkTokens& think) noexcept;
+
+/// Passthrough CH_TOOL admissibility: never EOS, a nested opener or a think control; `</tool_call>` always; on the
+/// last budget token (rem_after == 0) nothing else; otherwise any visible text.
 inline bool is_lang_tool_token_allowed(const q4lp::CompiledPolicy& pol, const LangToolTokens& tool,
-                                       uint32_t tok, uint32_t rem_after) noexcept {
+                                       const LangThinkTokens& think, uint32_t tok, uint32_t rem_after) noexcept {
     if (!tool.enabled() || tok >= pol.vocab_size || pol.is_eos_flag[tok]) return false;
-    if (tok == tool.close_id) return true;
-    if (rem_after == 0u) return false;
     if (tok == tool.open_id) return false;
-    return (pol.tok_types[tok] == 1 || pol.tok_types[tok] == 6) &&
-           (pol.tok_offsets[tok + 1] > pol.tok_offsets[tok]);
+    if (think.enabled() && (tok == think.open_id || tok == think.close_id)) return false;
+    if (tok == tool.close_id) return true;
+    if (rem_after < 1u) return false;
+    return is_visible_text_token(pol, tok);
 }
 
-/// Per-request UTF-8 byte DFA + CH_TOOL + MTHR guard.
+/// UTF-8 completion tables for CHAN_THINK: the fewest tokens that return each UTF-8 state to a scalar boundary.
+struct ThinkUtf8Edge {
+    uint32_t tok;
+    uint8_t next_st;
+    uint16_t close_cost;
+};
+
+struct ThinkUtf8Tables {
+    std::array<uint16_t, 8> min_close_tokens{};
+    std::vector<uint64_t> root_complete_bits;
+    std::vector<ThinkUtf8Edge> root_partial_edges;
+    std::array<std::vector<ThinkUtf8Edge>, 8> mid_edges;
+};
+
+/// Shared, cached per (policy, tool, think).
+std::shared_ptr<const ThinkUtf8Tables> think_utf8_tables(const q4lp::CompiledPolicy& pol, const LangToolTokens& tool,
+                                                         const LangThinkTokens& think);
+
+/// Shared, cached per policy: the visible-text token bitset in the CUDA layout ((vocab + 31) / 32 words), the domain of
+/// MTHR's max_forbid so special/control tokens never trigger a boost.
+std::shared_ptr<const std::vector<uint32_t>> visible_text_bits_u32(const q4lp::CompiledPolicy& pol);
+
+/// The channel the reply starts in: a forward scan of the current assistant turn (after the last `turn_start_tok`,
+/// when >= 0) of the prompt, so a prompt that opens `<think>` (or a forced `<tool_call>`) starts in that channel.
+LangChannel detect_turn_initial_channel(const int64_t* ids, size_t n, const LangToolTokens& tool,
+                                        const LangThinkTokens& think, int64_t turn_start_tok) noexcept;
+
+/// Per-request UTF-8 byte DFA + CH_TOOL + CHAN_THINK + MTHR guard.
 /// Zero GPU/PCIe overhead on unhit tokens; triggers 1-bit allow_mask + MTHR resample_row_mthr only on hits.
 struct LangPolicyGuard {
     bool on = false;
     std::shared_ptr<const q4lp::CompiledPolicy> policy;
     uint16_t state = 0;
     LangChannel chan = LangChannel::vis;
+    uint8_t think_utf8 = UTF8_ST_ROOT;
     LangToolTokens tool{};
-    std::vector<uint32_t> extra_allow;  // sorted unique root-allowed token IDs (<think>, </think>, preserve)
+    LangThinkTokens think{};
+    std::shared_ptr<const ThinkUtf8Tables> think_tables;
+    std::shared_ptr<const std::vector<uint32_t>> visible_bits;
+    std::vector<uint32_t> extra_allow;  // sorted unique validated ROOT->ROOT token IDs
     float mthr_delta = 2.0f;
     float mthr_margin = 0.5f;
 
@@ -219,28 +324,43 @@ struct LangPolicyGuard {
     uint64_t fast_unhit_rows = 0;
     uint64_t masked_hits = 0;
     uint64_t tool_rows = 0;
+    uint64_t think_rows = 0;
 
     void reset() {
         on = false;
         policy.reset();
         state = 0;
         chan = LangChannel::vis;
+        think_utf8 = UTF8_ST_ROOT;
         tool = {};
+        think = {};
+        think_tables.reset();
+        visible_bits.reset();
         extra_allow.clear();
         mthr_delta = 2.0f;
         mthr_margin = 0.5f;
-        rows_checked = fast_unhit_rows = masked_hits = tool_rows = 0;
+        rows_checked = fast_unhit_rows = masked_hits = tool_rows = think_rows = 0;
     }
 
+    /// `start` is the channel the reply begins in (detect_turn_initial_channel); a disabled channel falls back to vis.
     void begin(std::shared_ptr<const q4lp::CompiledPolicy> pol, float delta, float margin,
-               std::vector<uint32_t> allow_ids, LangToolTokens tool_toks) {
+               const std::vector<uint32_t>& allow_ids, LangToolTokens tool_toks, LangThinkTokens think_toks,
+               LangChannel start) {
         reset();
         if (!pol) return;
         policy = std::move(pol);
-        mthr_delta = delta;
-        mthr_margin = margin;
-        extra_allow = std::move(allow_ids);
+        mthr_delta = (std::isfinite(delta) && delta >= 0.0f) ? delta : 0.0f;
+        mthr_margin = std::isfinite(margin) ? margin : 0.5f;
         tool = tool_toks;
+        think = think_toks;
+        sanitize_lang_channels(*policy, tool, think);
+        for (uint32_t t : allow_ids)
+            if (is_valid_extra_allow_token(*policy, t, tool, think)) extra_allow.push_back(t);
+        if (think.enabled()) think_tables = think_utf8_tables(*policy, tool, think);
+        visible_bits = visible_text_bits_u32(*policy);
+        chan = start;
+        if (chan == LangChannel::tool && !tool.enabled()) chan = LangChannel::vis;
+        if (chan == LangChannel::think && !think.enabled()) chan = LangChannel::vis;
         on = true;
     }
 
@@ -248,54 +368,109 @@ struct LangPolicyGuard {
         return !extra_allow.empty() && std::binary_search(extra_allow.begin(), extra_allow.end(), tok);
     }
 
-    inline bool token_allowed(uint32_t tok, uint32_t rem_after, uint16_t& next_st,
-                              LangChannel& next_ch) const noexcept {
+    /// One step of (state, chan, think_utf8) on `tok` with `rem_after` tokens of budget left after it.
+    inline bool token_allowed(uint32_t tok, uint32_t rem_after, uint16_t& next_st, LangChannel& next_ch,
+                              uint8_t& next_u8) const noexcept {
         const auto& pol = *policy;
         if (tok >= pol.vocab_size) return false;
+        next_st = state;
+        next_ch = chan;
+        next_u8 = think_utf8;
+
         if (chan == LangChannel::tool) {
-            if (!is_lang_tool_token_allowed(pol, tool, tok, rem_after)) return false;
-            if (tok == tool.close_id) {
-                next_ch = LangChannel::vis;
-                next_st = 0;
-            } else {
-                next_ch = LangChannel::tool;
-                next_st = 0;
+            if (!tool.enabled()) return false;
+            if (pol.is_eos_flag[tok] || tok == tool.open_id) return false;
+            if (think.enabled() && (tok == think.open_id || tok == think.close_id)) return false;
+            if (!tool.protect_body) {
+                if (!is_lang_tool_token_allowed(pol, tool, think, tok, rem_after)) return false;
+                if (tok == tool.close_id) {
+                    next_st = 0;
+                    next_ch = LangChannel::vis;
+                    next_u8 = UTF8_ST_ROOT;
+                }
+                return true;
             }
+            // Protected body: the profile DFA; `</tool_call>` only at a root; no EOS, nested controls, lang_allow or MTHR.
+            if (tok == tool.close_id) {
+                if (state >= pol.dfa.num_roots) return false;
+                next_st = 0;
+                next_ch = LangChannel::vis;
+                next_u8 = UTF8_ST_ROOT;
+                return true;
+            }
+            if (rem_after < 1u) return false;
+            if (!pol.is_allowed(state, tok, rem_after - 1u)) return false;
+            const uint16_t nxt = pol.advance_token(state, tok);
+            if (nxt == q4lp::INVALID_STATE || pol.closing_distance[nxt] > rem_after - 1u) return false;
+            next_st = nxt;
             return true;
         }
+
+        if (chan == LangChannel::think) {
+            if (!think.enabled()) return false;
+            if (pol.is_eos_flag[tok] || tok == think.open_id) return false;
+            if (tool.enabled() && (tok == tool.open_id || tok == tool.close_id)) return false;
+            if (tok == think.close_id) {
+                if (think_utf8 != UTF8_ST_ROOT) return false;
+                next_st = 0;
+                next_ch = LangChannel::vis;
+                next_u8 = UTF8_ST_ROOT;
+                return true;
+            }
+            if (!is_visible_text_token(pol, tok)) return false;
+            const uint32_t b0 = pol.tok_offsets[tok];
+            const uint32_t b1 = pol.tok_offsets[tok + 1];
+            const uint8_t ns = utf8_step_bytes(think_utf8, pol.tok_bytes.data() + b0, size_t(b1 - b0));
+            if (ns >= 8u) return false;
+            const uint16_t ucost = think_tables ? think_tables->min_close_tokens[ns] : (ns == 0u ? 0u : 1u);
+            if (ucost == q4lp::DIST_INF || rem_after < uint32_t(ucost)) return false;
+            next_u8 = ns;
+            return true;
+        }
+
         // CHAN_VIS
-        if (pol.is_eos_flag[tok]) {
-            if (state >= pol.dfa.num_roots) return false;
-            next_st = state;
-            next_ch = LangChannel::vis;
-            return true;
+        if (pol.is_eos_flag[tok]) return state < pol.dfa.num_roots;
+        if (tool.enabled()) {
+            if (tok == tool.open_id) {
+                if (state >= pol.dfa.num_roots || rem_after < 1u) return false;
+                next_st = 0;
+                next_ch = LangChannel::tool;
+                return true;
+            }
+            if (tok == tool.close_id) return false;
         }
-        if (tool.enabled() && tok == tool.open_id) {
-            if (state >= pol.dfa.num_roots || rem_after == 0u) return false;
+        if (think.enabled()) {
+            if (tok == think.open_id) {
+                if (state >= pol.dfa.num_roots || rem_after < 1u) return false;
+                next_st = 0;
+                next_ch = LangChannel::think;
+                next_u8 = UTF8_ST_ROOT;
+                return true;
+            }
+            if (tok == think.close_id) return false;
+        }
+        // The DFA first, so a token both DFA-valid and in lang_allow keeps its root.
+        if (pol.is_allowed(state, tok, rem_after)) {
+            const uint16_t nxt = pol.advance_token(state, tok);
+            if (nxt != q4lp::INVALID_STATE && pol.closing_distance[nxt] <= rem_after) {
+                next_st = nxt;
+                return true;
+            }
+        }
+        if (state < pol.dfa.num_roots && is_extra_allowed(tok)) {
             next_st = 0;
-            next_ch = LangChannel::tool;
             return true;
         }
-        if (is_extra_allowed(tok)) {
-            if (state >= pol.dfa.num_roots) return false;
-            next_st = 0;
-            next_ch = LangChannel::vis;
-            return true;
-        }
-        if (!pol.is_allowed(state, tok, rem_after)) return false;
-        const uint16_t nxt = pol.advance_token(state, tok);
-        if (nxt == q4lp::INVALID_STATE || pol.closing_distance[nxt] > rem_after) return false;
-        next_st = nxt;
-        next_ch = LangChannel::vis;
-        return true;
+        return false;
     }
 
-    /// Builds the 1-bit packed allow mask (n_words = (vocab + 31) / 32) for the current (state, chan, rem_after).
+    /// Builds the 1-bit packed allow mask (n_words = (vocab + 31) / 32) for the current (state, chan, rem_after),
+    /// bit-exact with token_allowed.
     void build_allow_mask_u32(uint32_t rem_after, std::vector<uint32_t>& out_u32) const;
 
     /// Scans `out[first .. emit_a]` (stopping at `max_emit` or any EOS).
     /// On unhit: advances DFA/channel state in O(1) per token with zero GPU overhead.
-    /// On hit at `miss`: builds 1-bit allow_mask + optional MthrSpec, invokes
+    /// On hit at `miss`: builds 1-bit allow_mask + optional MthrSpec (CHAN_VIS roots only), invokes
     /// `resample(miss, mask_ptr, n_words, mthr_ptr, new_tok)`, advances state with `new_tok`,
     /// writes `out[miss] = new_tok`, and truncates `emit_a = a = miss`.
     template <typename ResampleFn>
@@ -309,11 +484,13 @@ struct LangPolicyGuard {
         for (int i = first; i <= limit; ++i) {
             ++rows_checked;
             if (chan == LangChannel::tool) ++tool_rows;
+            else if (chan == LangChannel::think) ++think_rows;
             const int32_t tok_i = out[i];
             const uint32_t rem_after = (uint32_t) std::max(0, max_emit - 1 - i);
             uint16_t nxt_st = state;
             LangChannel nxt_ch = chan;
-            if (tok_i < 0 || !token_allowed((uint32_t) tok_i, rem_after, nxt_st, nxt_ch)) {
+            uint8_t nxt_u8 = think_utf8;
+            if (tok_i < 0 || !token_allowed((uint32_t) tok_i, rem_after, nxt_st, nxt_ch, nxt_u8)) {
                 miss = i;
                 miss_rem_after = rem_after;
                 break;
@@ -321,6 +498,7 @@ struct LangPolicyGuard {
             ++fast_unhit_rows;
             state = nxt_st;
             chan = nxt_ch;
+            think_utf8 = nxt_u8;
             if (std::find(eos_ids.begin(), eos_ids.end(), (int64_t) tok_i) != eos_ids.end()) break;
         }
         if (miss < 0) return true;
@@ -334,6 +512,7 @@ struct LangPolicyGuard {
         if (chan == LangChannel::vis && mthr_delta > 0.0f && state < policy->dfa.num_roots &&
             !policy->target_script_u32.empty()) {
             mthr.target_bits = policy->target_script_u32.data();
+            mthr.visible_bits = visible_bits ? visible_bits->data() : nullptr;
             mthr.target_key = policy->cache_key;
             mthr.delta = mthr_delta;
             mthr.margin = mthr_margin;
@@ -352,12 +531,14 @@ struct LangPolicyGuard {
         }
         uint16_t nxt_st = state;
         LangChannel nxt_ch = chan;
-        if (!token_allowed((uint32_t) new_tok, miss_rem_after, nxt_st, nxt_ch)) {
+        uint8_t nxt_u8 = think_utf8;
+        if (!token_allowed((uint32_t) new_tok, miss_rem_after, nxt_st, nxt_ch, nxt_u8)) {
             err = "lang_policy: resampled token violated DFA/channel invariant";
             return false;
         }
         state = nxt_st;
         chan = nxt_ch;
+        think_utf8 = nxt_u8;
         out[miss] = new_tok;
         emit_a = miss;
         a = miss;
