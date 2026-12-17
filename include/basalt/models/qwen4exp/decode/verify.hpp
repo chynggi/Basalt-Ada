@@ -27,6 +27,7 @@
 
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/lang_mask.hpp"
@@ -193,13 +194,14 @@ public:
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
-    /// The device arena init carves for windows of up to max_t rows with this head: what a start that sizes its expert
-    /// cache before the verifier sets aside for it.  0 without output.weight.
-    static uint64_t arena_bytes(const WeightTable& wt, const ModelGeometry& g, const SessionState& ss, const NativeHead* head,
-                                int max_t);
-    /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) after an `init` with this
-    /// session and `max_t`.
-    static uint64_t slots_arena_bytes(const ModelGeometry& g, const SessionState& ss, int slots, int max_t);
+    /// The device arena init carves for windows of up to max_t rows over a session of `max_cells` cells and `k` routed
+    /// experts a token, with a head of this form (null: none) and `n_vocab` rows: what a start sizes its expert cache
+    /// beside, and what --gpu-plan counts, from the pack and the flags alone.
+    static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
+                                int64_t max_cells, int max_t);
+    /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
+    /// rows with `k` routed experts a token.
+    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
     /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
     /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
     static void prepare_device();
@@ -477,11 +479,13 @@ public:
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
     /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
-    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
+    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool tap_hc_mean = false) {
         df_taps_ = taps;
         df_ld_ = ld;
         df_layers_ = std::move(layers);
-        if (df_taps_ev_ == nullptr) (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
+        df_tap_hc_mean_ = tap_hc_mean;
+        if (lb_ == 0 && next_ == nullptr && df_taps_ev_ == nullptr)
+            (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
     }
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
     /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may
@@ -520,11 +524,11 @@ private:
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
     int dm_rows_ = 0;        // the rows of a window it holds
     /// The rows a window holds when `init` is asked for `max_t`: at most as many as fit their entries in the device plan.
-    static int plan_rows(const ModelGeometry& g, const SessionState& ss, int max_t);
+    static int plan_rows(const ModelGeometry& g, int64_t k, int max_t);
     // the window's sizes that the arena's layout reads: the vocabulary, the selection width, the index blocks, the plan
-    void size_window(int64_t n_vocab, const ModelGeometry& g, const SessionState& ss, int max_t);
-    // lays the arena out from `base` (null: counts only); its bytes
-    uint64_t carve(uint8_t* base, const ModelGeometry& g, const SessionState& ss, int max_t);
+    void size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t);
+    // lays the arena out from `base` (null: counts only) for the head of form `head_form_`; its bytes
+    uint64_t carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t);
     /// The windows run the tail now: always when the stage started with experts out of VRAM, and on a stage that started
     /// with every expert resident only while some are out (ar_off_); its zero-doorbell windows use nothing of the tail.
     bool tail_on() const { return dm_ != nullptr && !ar_on(); }
@@ -578,6 +582,7 @@ private:
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
+    bool df_tap_hc_mean_ = false;
     cudaEvent_t wait_ev_ = nullptr;
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit
     bool pdl_rec_ = false;   // record_window may use programmatic dependent launch
@@ -718,6 +723,8 @@ private:
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeHead* head_ = nullptr;
+    NativeHead::Form head_form_;   // head_'s form, which the arena's layout reads (no head: none of its buffers)
+    bool head_on_ = false;
     int max_t_ = 0;
     int last_t_ = 0;
     int last_cap_ = 0;   // captured row count of the last batch window (may round up from last_t_)

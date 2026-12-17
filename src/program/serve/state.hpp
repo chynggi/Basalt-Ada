@@ -168,6 +168,11 @@ public:
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
     void shed_if_low();
+    /// `CACHE CLEAR`, between requests and windows: the parked conversations leave RAM and the disk tier's conversations
+    /// are deleted, none written on the way. What a request holds (its slot, its checkpoints, a conversation it took from
+    /// the cache) is not touched, and a conversation dropped here is read again by the turn that would have resumed it.
+    /// Answers one `CACHE conversations=N ram_mib=M disk_conversations=K disk_mib=L` line and the `CONV` figures.
+    void clear_conversation_cache();
     /// The memory trim (the `TRIM` command, POST /v1/trim; also run by the guard before it would stop a request):
     /// parked conversations go to the disk tier, `deep` (between requests only) also writes the live conversation
     /// there, then `trim_ram` gives memory back. Engine thread only. Returns the MiB free before and after.
@@ -389,6 +394,7 @@ public:
     struct SlotMeet {
         int64_t match = 0;   ///< the tokens of the prompt the slot's conversation continues (another conversation sharing a head: 0)
         int64_t held = 0;    ///< the tokens it holds
+        bool turn = false;   ///< the prompt keeps the latest turn, even if the client omitted the reply's thinking
     };
     std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media) const;
     /// Holds a prompt and returns its handle.
@@ -409,7 +415,7 @@ public:
     std::atomic<int64_t> ram_trim_ms{-1};   // when the guard last trimmed at RamLevel::Critical (steady ms; -1: not)
     uint64_t guard_floor{};
     uint64_t ready_avail{};
-    uint64_t ready_rss{};
+    uint64_t ready_footprint{};
     uint64_t shed_drop{};
     std::string line{};
     // ---- the slots: the slots of the batch windows
@@ -473,6 +479,7 @@ public:
         // rows, then the turn checkpoint at the prompt's last token when `pend_check`
         std::vector<int32_t> pend;
         bool pend_check = false;
+        bool pend_anchor = false;   ///< that turn checkpoint becomes the chain's anchor (ConversationCheckpoint::anchor)
         double pend_read_ms = 0.0;   ///< ms spent reading deferred prompt tokens (w.reading), reported on BDONE
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
         // `sl = BSlot{}`, which resets these: the first window after admission is never judged

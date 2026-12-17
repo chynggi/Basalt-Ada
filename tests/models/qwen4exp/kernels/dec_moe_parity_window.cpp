@@ -709,8 +709,9 @@ void window_checks(LayerCase& c, int T) {
                 ck(cudaMemcpy(d_plan, &P, sizeof P, cudaMemcpyHostToDevice), "plan back");   // the checks below read it
             }
 
-            // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows); its shared rows hold
-            // the persistent kernels run a group past a tile of 12 entries in tiles, so every window the tail holds runs here
+            // The TMA kernel stages 8 gate/up or 32 down rows and holds up to 12 entries per group.
+            const bool tma_fits = BASALT_CUDA_CC >= 90 && T <= 12 && L.gu_row * 8 <= 11776 && L.d_row * 32 <= 11776;
+            // The fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows).
             if (peer_ok) {
                 float* d_p3 = dmal<float>((size_t) K::kDmCap * H);
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
@@ -723,13 +724,7 @@ void window_checks(LayerCase& c, int T) {
                 report(what, l, ndiff_rows(a3, b3, rows), rows.size() * H);
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                 for (int kind : {1, 2, 3}) {
-                    // the TMA kernel requires sm_90+ and stages 8 gate/up or 32 down rows in 11776 bytes
-#if BASALT_CUDA_CC < 90
-                    if (kind == 1) continue;
-#endif
-                    if (kind == 1 && (L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
-                    // its shared rows hold 12 entries of a group: a wider window's group has no such kernel
-                    if (kind == 1 && T > 12) continue;
+                    if (kind == 1 && !tma_fits) continue;
                     ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                     K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, kind, n);
                     ck(cudaStreamSynchronize(s0), "vram kind");
@@ -757,8 +752,6 @@ void window_checks(LayerCase& c, int T) {
                                              n, n, d_xq2, dv[0].scr, d_parts, s0);
                 }) - r0;
                 const double uf = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0); }) - r0;
-                // the bulk-copy kernel stages 8 gate/up and 32 down rows: formats with wider rows are not timed (nan)
-                const bool tma_fits = L.gu_row * 8 <= 11776 && L.d_row * 32 <= 11776;
                 const double ut = !tma_fits ? std::nan("") :
                     time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 1); }) - r0;
                 const double u2 = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 2, n); }) - r0;

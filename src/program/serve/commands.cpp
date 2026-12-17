@@ -255,6 +255,10 @@ Flow Runtime::dispatch() {
         stats_tick(true);   // the cards' expert slots moved
         return Flow::next;
     }
+    if (line == "CACHE CLEAR") {   // between requests and windows: nothing in flight holds a parked conversation
+        clear_conversation_cache();
+        return Flow::next;
+    }
     // TRIM, between requests (the server's POST /v1/trim): parked and live conversations go to the disk tier and the
     // engine gives back the RAM it can without a reload. Reply: TRIM before_mib=<free> after_mib=<free>.
     if (line == "TRIM") {

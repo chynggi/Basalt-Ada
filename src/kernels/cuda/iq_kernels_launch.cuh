@@ -22,7 +22,7 @@ namespace basalt::kernels {
 namespace {
 
 // the types dq_dispatch dequantizes; every host entry point accepts them for every role, and a down-only format
-// (e.g. IQ4_NL, Q5_1) is refused as gate/up by native_expert_supported's gu_qk, not here
+// (e.g. Q5_1) is refused as gate/up by native_expert_supported's gu_qk, not here
 bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 19 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 8 || t == 39 || t == 40 || t == 46;
@@ -59,9 +59,30 @@ constexpr bool g_gu_stage = false;
 // the grid formats' gate/up rows two a warp (native_gu2_kernel), and the SwiGLU pass inside the down kernel
 // (native_down2_kernel); native_grouped_set_gu2 sets it for tests.  The same bits.
 int g_gu2 = 2;
+// This thread's grouped calls may launch SwiGLU/down as programmatic dependents (see native_grouped_set_dependents)
+inline thread_local bool t_dependents = true;
 // the most block rows a grouped call launches when its caller leaves grid_groups to it (more groups take the stride;
 // the same bits)
 constexpr int g_dec_gy = 24;
+// Whether the current device and the stream kernel's compiled image both support sm_90+ programmatic dependent
+// launches and TMA/mbarrier stream stages; an sm_89 (-DPEER_ADA=ON) or sm_86/sm_80 (-DPEER_AMPERE=ON) peer card
+// takes plain launches and the tile kernels.
+bool sm90_usable(const void* func) {
+    static std::atomic<int> ok[64];   // per device: 0 unknown, 1 yes, 2 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    int v = ok[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int major = 0;
+        cudaFuncAttributes fa{};
+        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                       major >= 9 && cudaFuncGetAttributes(&fa, func) == cudaSuccess;
+        if (!q) (void) cudaGetLastError();
+        v = q && fa.ptxVersion >= 90 && fa.binaryVersion >= 90 ? 1 : 2;
+        ok[dev].store(v, std::memory_order_release);
+    }
+    return v == 1;
+}
 // IQ3_XXS gate/up on int8 tensor cores (1), or only for the calls whose caller asks (2): off (0)
 constexpr int g_gu_mma = 0;
 thread_local int t_gu_mma_hint = 0;

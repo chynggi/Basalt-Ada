@@ -44,7 +44,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         nxt = a + first[:-1] + [10, 11]
         handle, n = self.engine._hold_prompt(nxt, None)
         with self.engine.ctl:
-            meet = self.engine._meet(handle, self.engine.gen)
+            meet, _ = self.engine._meet(handle, self.engine.gen)
         self.engine._send(f"PFREE {handle}")
         self.assertEqual(n, len(nxt))
         covered = [b for b, m in enumerate(meet) if m]
@@ -89,7 +89,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         handle, _ = e._hold_prompt(prompt + list(b"ok, done.") + [10], None)
         try:
             with e.ctl:
-                match = e._meet(handle, e.gen)
+                match, _ = e._meet(handle, e.gen)
         finally:
             e._send(f"PFREE {handle}")
         self.assertEqual(match[slot], len(prompt) + len(b"ok, done."))
@@ -210,6 +210,16 @@ class ParallelSlots(test_parallel.ParallelCase):
         e._bdone_last("BDONE 0 30 stop 9.0 20 40".split())                           # an older engine: no windows
         self.assertNotIn("windows", e.last)
 
+    def test_bdone_carries_the_ssd_lookups(self):
+        e = ProcessEngine("missing-executable", [], lazy=True)
+        e.batch = 2
+        e._parse_done("DONE 1 10 1.0 2.0 length 0 0 0 0 0 0 5 0.0 10 0 1")
+        self.assertEqual(e.last["file_reads"], 5)
+        e._bdone_last("BDONE 0 30 stop 9.0 20 40 6 100 200 10 37".split())          # the slot's own lookups
+        self.assertEqual((e.last["lookups"], e.last["offloaded"], e.last["file_reads"]), (200, 10, 37))
+        e._bdone_last("BDONE 0 30 stop 9.0 20 40 6 100 200 10".split())             # an older engine: none, never the admission's
+        self.assertNotIn("file_reads", e.last)
+
     def test_deferred_prompt_read_ms_on_bdone_folds_into_prompt_ms(self):
         e = ProcessEngine("missing-executable", [], lazy=True)
         e.batch = 2
@@ -217,7 +227,8 @@ class ParallelSlots(test_parallel.ParallelCase):
         first = []
         last0 = e.last
         e._parse_done("DONE 0 8 0.5 0.0 length 0 0 0 0 0 0 0 0.0 1 0 1")
-        e._bdone_last("BDONE 0 20 stop 80.0 10 15 4 12 16 1 32.5".split())
+        e._bdone_last("BDONE 0 20 stop 80.0 10 15 4 12 16 1 37 32.5".split())
+        self.assertEqual(e.last["file_reads"], 37)
         e._carry_run(carry, first, last0, True)
         self.assertAlmostEqual(e.last["prompt_ms"], 33.0)
         self.assertAlmostEqual(e.last["decode_ms"], 80.0)
@@ -586,7 +597,7 @@ class ParallelSlots(test_parallel.ParallelCase):
     def test_the_prompt_time_of_a_request_that_moves_between_solo_and_slots_is_its_read_not_the_last_run(self):
         """A request that goes solo -> slot -> solo again reads its prompt once; the runs after the first re-read one
         token, and their ~0 ms must not become the request's prompt time (a huge tok/s in the done line)."""
-        from serve.service import done_line
+        from serve.service_core import done_line
         self.start(2, counts=True, slot_cache=True, pms=True)
         got = self.timed_chats(["blocker LONGREPLY", "second one"], gap=0.1, max_tokens=400)
         kinds = [l.split()[0] for l in self.log.read_text().splitlines()]

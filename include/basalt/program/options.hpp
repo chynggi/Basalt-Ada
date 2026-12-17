@@ -52,6 +52,10 @@ struct CommonOptions {
     int expert_cache = model::flag_default::expert_cache;
     /// Multi-GPU: the VRAM a card after the main one leaves free
     int peer_reserve_mib = model::flag_default::peer_reserve_mib;
+    std::vector<int> peer_reserves_mib; ///< --gpu order, excluding the main card
+    int peer_reserve_for(size_t peer) const {
+        return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
+    }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --ablate FILE: an external direction bank applied at inference time by the models that take it.
@@ -82,8 +86,10 @@ struct CommonOptions {
     bool grammar = false;
     /// --script-filter off|auto|ban-cjk: suppress cross-lingual script leakage (CJK, Hangul, Kana, Cyrillic, Thai,
     /// Arabic) in replies without touching the hot path. off (default, exact): disabled; auto: -10.0 logit penalty on
-    /// scripts absent from the prompt with adaptive unlock; ban-cjk: hard -inf ban on CJK/Hangul.
-    enum class ScriptFilter : uint8_t { off = 0, auto_mode = 1, ban_cjk = 2 };
+    /// scripts absent from the prompt with adaptive unlock; ban-cjk: hard -inf ban on CJK/Hangul;
+    /// ban-latin: -10.0 penalty on Latin letters when the last user turn has none, with Latin allowed
+    /// inside inline code and fenced code.
+    enum class ScriptFilter : uint8_t { off = 0, auto_mode = 1, ban_cjk = 2, ban_latin = 3 };
     ScriptFilter script_filter = ScriptFilter::off;
     /// --lang-policy-dir DIR: directory of compiled `.q4lp` UTF-8 byte-level DFA tables (0-weight cross-script guard).
     /// --lang-profile NAME: default profile (e.g. off, ko, ko-cjk, en, ja, ru, zh-Hans, zh-Hant); overridable per request.
@@ -117,6 +123,9 @@ struct CommonOptions {
     std::string gpu, gpu_mode, gpu_share;
     basalt::model::GpuCards gpus;      ///< the cards chosen, main first, with their mode and shares (set by cli::select_gpus)
     bool gpu_plan = false;
+    /// --plan-reclaim-mib: memory --gpu-plan counts as free on top of the driver's figure, per card (a running server the
+    /// planned start replaces holds it now)
+    std::vector<GpuReclaim> plan_reclaim;
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
     std::string model_name;            ///< the pack's community-row name from the model registry (empty when unknown), for --gpu-plan
