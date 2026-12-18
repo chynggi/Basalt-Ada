@@ -78,6 +78,9 @@ bin/basalt doctor
 
 On Windows, run `.\bin\basalt.exe doctor` from PowerShell.
 
+If you serve from a config file, run `bin/basalt doctor --config basalt_config.json` with the same file.
+This checks the configured host, port and model paths. A bare `doctor` checks the default port 8080.
+
 This example uses one Ada Lovelace card. From the Basalt-Ada folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
 
 ```sh

@@ -223,6 +223,9 @@ void test_v8_mixed_layout() {
 
 void test_complement_plan() {
     using namespace basalt::core::detail;
+    require(in_pinned_prefix(32, 32, 64), "last fully registered blob should be pinned");
+    require(!in_pinned_prefix(32, 33, 64), "a blob crossing the pin boundary must be staged");
+    require(!in_pinned_prefix(64, 1, 64) && !in_pinned_prefix(UINT64_MAX, 2, 64), "invalid pinned range");
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     std::string error;
@@ -868,6 +871,8 @@ void test_v8_spare_best_fit() {
     uint64_t off_small = 0, off_large = 0;
     uint8_t* p_small = src.spare_take(0, off_small, 2);
     require(p_small != nullptr, "spare_take for small expert failed");
+    require(!src.spare_pinned(0, off_small, 2), "pageable spare reported as pinned");
+    require(!src.spare_pinned(-1, off_small, 2), "invalid layer reported as pinned");
     uint8_t* p_large = src.spare_take(0, off_large, 0);
     require(p_large != nullptr && off_large != off_small,
             "spare_take for large expert failed (small take consumed the large spare)");

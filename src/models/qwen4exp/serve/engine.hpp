@@ -11,6 +11,7 @@
 #include "pipe_gate.hpp"
 #include "reading_claims.hpp"
 #include "tier_rank.hpp"
+#include "adaptive_swap.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -320,7 +321,6 @@ private:
     std::vector<uint8_t> xq_taken_;
     bool adapt_fast{};
     float fast_decay{};
-    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
     bool peer_excl{};
     bool xq_across{};
     std::vector<XSwap> xq{};
@@ -342,6 +342,7 @@ private:
     std::vector<std::pair<int32_t, int32_t>> xq_released{};
     std::vector<std::pair<int32_t, int32_t>> xq_spare_released{};
     std::vector<uint8_t> xq_copy_ok{};
+    std::vector<uint8_t> xq_evict_ok{};
     bool xq_word_failed{};
     int S{};
     int S_mtp{};
@@ -519,6 +520,18 @@ private:
         if (ba_job) ba_thr.join();
         ba_job = false;
     }
+    // Lazy double-buffered pinned staging for pageable adaptive swaps so ba_thr never issues pageable DMA beside live windows.
+    static constexpr int kAdaptStageSlots = 32;
+    uint8_t* adapt_stage_{};
+    size_t adapt_stage_stride_{};
+    int adapt_stage_slots_{};
+    bool adapt_stage_tried_{};
+    cudaEvent_t adapt_stage_ev_[2]{};
+    bool adapt_stage_busy_[2]{};
+    bool ensure_adapt_stage();
+    void release_adapt_stage();
+    void wait_adapt_stage_bank(int bank);
+    void record_adapt_stage_bank(int bank);
     double bt_run{};
     double bt_commit{};
     double bt_wait0{};

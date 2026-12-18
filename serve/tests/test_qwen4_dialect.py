@@ -3,12 +3,41 @@ and tool results in a role of their own, selected by what the template does; the
 `<tool_call><function=...>` calls Qwen3.5 writes too. Text only: no engine, no pack."""
 import json
 import os
+import threading
 import unittest
 
 from serve import frontend
 from serve.models import dialect_for
 from serve.models.qwen import Qwen
-from serve.models.qwen4 import MARK, TAG_OF, Qwen4, _as_text, is_qwen4_template
+from serve.models.qwen4 import MARK, TAG_OF, Qwen4, Qwen4Template, _as_text, is_qwen4_template
+from serve.engine.mock import MockEngine
+from serve.service import Service
+from serve.tests.support import merged
+from serve.util.text import ByteTokenizer
+
+
+class Qwen4Continuation(unittest.TestCase):
+    def test_edit_and_continue(self):
+        tok = ByteTokenizer()
+        tok.SPECIALS = [*tok.SPECIALS, *MARK]
+        svc = Service(MockEngine(tok, " mind?"), tok, Qwen4Template(), model_name="qwen4", dialect=Qwen4())
+        messages = [{"role": "system", "content": "The current date is 2026-12-17."},
+                    {"role": "user", "content": "hey"},
+                    {"role": "assistant", "content": "Hey! What's on your"}]
+        for controls in ({"enable_thinking": False}, {"reasoning_effort": "none"}, {}):
+            with self.subTest(controls=controls):
+                msgs, tools, kwargs = frontend.openai_to_messages({"messages": messages, "stream": True, **controls})
+                prompt, plain, cuts = svc.render_text(msgs, tools, kwargs)
+                if not controls:
+                    self.assertTrue(prompt.endswith("your<|im_end|>\n<|im_start|>assistant\n<think>"))
+                    continue
+                lead = messages[-1]["content"]
+                self.assertTrue(prompt.endswith("<|im_start|>assistant\n<think></think>" + lead))
+                self.assertEqual(plain[-1], (len(prompt) - len(lead), len(prompt)))
+                self.assertEqual(cuts[-1], plain[-1][0])
+                ids = svc.encode_prompt(msgs, tools, kwargs)
+                out = svc.run(ids, svc.thinking_on(kwargs), tools, 32, {}, threading.Event())
+                self.assertEqual(merged([item for kind, item in out if kind == "event"]), [("content", " mind?")])
 
 
 class TestQwen4ForcedOpening(unittest.TestCase):
