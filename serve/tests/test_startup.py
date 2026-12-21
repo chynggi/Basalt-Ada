@@ -43,8 +43,8 @@ class Up(unittest.TestCase):
         self.router = Router([], shared=Shared(None), registry=self.registry)
         self.httpd = handler.serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
-        self.addCleanup(self.httpd.shutdown)
         self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
 
     def call(self, method, path, body=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
@@ -188,7 +188,7 @@ class RegistryRules(unittest.TestCase):
     def test_model_entry_names_the_effort_tiers_the_template_takes(self):
         svc = service("A")
         reasoning = svc.model_entry()["reasoning"]      # dialect_for(None) is the Qwen one
-        self.assertEqual(reasoning, {"supported_efforts": ["max", "medium", "low", "none"], "default_effort": "max"})
+        self.assertEqual(reasoning, {"supported_efforts": ["xhigh", "medium", "low", "none"], "default_effort": "xhigh"})
         svc.reasoning_effort = "low"
         self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "low")
         svc.reasoning_effort = "none"

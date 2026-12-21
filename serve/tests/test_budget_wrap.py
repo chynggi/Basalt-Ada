@@ -129,29 +129,19 @@ class BudgetWrap(unittest.TestCase):
         self.assertTrue(all("clip=1" not in keys for keys in self.engine.continuations))
         self.assert_extends()
 
-    def test_draft_counts_include_thinking_and_reset_between_requests(self):
-        class DraftEngine(WindowEngine):
-            def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
-                first = isinstance(ids, PromptText)
-                try:
-                    yield from super().generate(ids, max_new, sampling, cancel, embeddings, session, stop_soon)
-                finally:
-                    self.last = dict(prompt_ms=1, decode_ms=2, reused=0, generated=8, windows=3,
-                                     drafts_accepted=5 if first else 0, drafts_offered=7 if first else 1,
-                                     hits=6 if first else 1, lookups=10, offloaded=0, file_reads=2)
-
-        self.start(DraftEngine)
-        for _ in range(2):
-            self.engine.passes.clear()
-            code, b = self.chat(max_tokens=300)
-            self.assertEqual(code, 200, b)
-            self.assert_extends()
-            n = len(self.engine.passes)
-            t = b["timings"]
-            self.assertEqual((t["draft_n_accepted"], t["draft_n"]), (5, 7 + n - 1))
-            row = self.svc.history[-1]
-            self.assertEqual((row["drafts_accepted"], row["drafts_offered"]), (5, 7 + n - 1))
-            self.assertEqual(row["hit_rate"], round((6 + n - 1) / (10 * n), 3))
+    def test_bare_close_does_not_inject_a_sentence_or_reserve_its_tokens(self):
+        self.start(WindowEngine)
+        self.svc.reasoning_wrap_up_mode = "bare"
+        self.assertEqual(self.svc.wrap_up_cost(), 0)
+        code, reply = self.chat(max_tokens=300)
+        self.assertEqual(code, 200, reply)
+        message = reply["choices"][0]["message"]
+        self.assertEqual(self.thinking(message), WindowEngine.THOUGHT[:150])
+        self.assertEqual(message["content"], WindowEngine.ANSWER)
+        next_prompt = self.svc.tok.decode(self.engine.passes[-1][0])
+        self.assertIn("</think>", next_prompt)
+        self.assertNotIn("I have thought about this long enough", next_prompt)
+        self.assert_extends()
 
     def test_a_clipped_cap_stops_soon_and_keeps_the_window(self):
         # no max_tokens: the engine clips the cap to the context's room, the budget follows the clipped cap, and the

@@ -132,12 +132,7 @@ struct ImageEncoder::Impl {
     LayerSlices ls;
     // the global tensors' offsets in `globals`
     uint64_t g_patch = 0, g_ln_pre = 0, g_pre_proj = 0, g_merger = 0, g_ad_in = 0, g_ad_out = 0, g_bytes = 0;
-    struct Slice {
-        uint64_t off, bytes, dst;
-    };
-    std::vector<std::vector<Slice>> reads;
-    int fd = -1;   // borrowed from the model
-    uint8_t* host = nullptr;   // globals followed by the two layer buffers
+    uint8_t* host = nullptr;   // page-locked: globals then every layer's slices
     uint64_t host_bytes = 0;
 
     ~Impl() {
@@ -244,21 +239,14 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     ls.attn_norm = slice((uint64_t) W * 4);
     ls.ffn_norm = slice((uint64_t) W * 4);
     ls.bytes = o;
-    m->fd = fd;
-    m->reads.resize(m->layers);
-    m->host_bytes = m->g_bytes + 2 * ls.bytes;
+    m->host_bytes = m->g_bytes + (uint64_t) m->layers * ls.bytes;
     if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
         return false;
-    int layer = -1;
     auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst) {
         const TensorRef* t = pack.find(name);
         if (!t || t->type != type || t->bytes != bytes) {
             err = name + ": missing or not of the encoder's shape";
             return false;
-        }
-        if (layer >= 0) {
-            m->reads[layer].push_back({t->offset, bytes, (uint64_t) (dst - m->host - m->g_bytes)});
-            return true;
         }
         if (!platform::pread_all(fd, dst, bytes, t->offset)) {
             err = "reading " + name + " failed";
@@ -280,8 +268,7 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
         }
     }
     for (int l = 0; l < m->layers; ++l) {
-        layer = l;
-        uint8_t* base = m->host + m->g_bytes;
+        uint8_t* base = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
         const std::string b = "v.blk." + std::to_string(l) + ".";
         if (!read(b + "attn_qkv", kTypeBF16, (uint64_t) 3 * W * W * 2, base + ls.qkv) ||
             !read(b + "attn_out", kTypeBF16, (uint64_t) W * W * 2, base + ls.out) ||
@@ -364,24 +351,13 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                                           accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                              "an encoder product", err);
     };
-    uint8_t* host_layers = m.host + m.g_bytes;
+    const uint8_t* host_layers = m.host + m.g_bytes;
     auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done
         const int b = l & 1;
-        if (!ok) return;
-        if (l >= 2)
-            ok = cuda_ok(cudaEventSynchronize(ready[b]), "waiting for the layer upload", err) &&
-                 cuda_ok(cudaStreamWaitEvent(cs, freed[b], 0), "waiting for the layer buffer", err);
-        uint8_t* buf = host_layers + (uint64_t) b * m.ls.bytes;
-        if (!ok) return;
-        for (const auto& slice : m.reads[l]) {
-            if (!platform::pread_all(m.fd, buf + slice.dst, slice.bytes, slice.off)) {
-                err = "cannot read image layer " + std::to_string(l);
-                ok = false;
-                return;
-            }
-        }
-        ok = cuda_ok(cudaMemcpyAsync(r.layer[b], buf, m.ls.bytes, cudaMemcpyHostToDevice, cs), "streaming a layer", err) &&
-             cuda_ok(cudaEventRecord(ready[b], cs), "recording the layer upload", err);
+        if (l >= 2) cudaStreamWaitEvent(cs, freed[b], 0);
+        ok = ok && cuda_ok(cudaMemcpyAsync(r.layer[b], host_layers + (uint64_t) l * m.ls.bytes, m.ls.bytes,
+                                           cudaMemcpyHostToDevice, cs), "streaming a layer", err);
+        cudaEventRecord(ready[b], cs);
     };
     try {
         if (ok) {
@@ -437,7 +413,7 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                 v_swiglu(gu, rc, F, act, s);
                 if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
             }
-            ok = ok && cuda_ok(cudaEventRecord(freed[b], s), "releasing the layer buffer", err);
+            cudaEventRecord(freed[b], s);
             if (ok && l + 2 < m.layers) fetch(l + 2);
         }
         if (ok) {

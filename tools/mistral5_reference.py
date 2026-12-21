@@ -1,13 +1,13 @@
 """PyTorch (CPU, float32) reference forward of Mistral 5 Nano: the parity oracle for the engine's mistral5 port.
 
-The formulas are those of Mistral's reference implementation (github.com/mistral/Mistral5-NemoChonk-Preview, Apache-2.0,
-vllm/models/mistral/mistral_large5 and vllm/model_executor/models/pixtral.py), written as plain torch ops: wide residual
-streams, gated DeltaProduct mixers, sparse MQA with its FP8 indexer and FP8 KV rows, the shortcut latent MoE, the MTP
+The formulas are those of Mistral's reference implementation (github.com/mistral/Mistral5-NemoChonk-Preview, Apache-2.0 code; the weights have their own license,
+vllm/models/mistral/mistral_large5 and vllm/model_executor/models/pixtral.py), written as plain torch ops: wide
+residual streams, gated DeltaProduct mixers, sparse MQA with its FP8 indexer and FP8 KV rows, the shortcut latent MoE, the MTP
 block and the Pixtral encoder. The streams and every activation stay float32.
 
 Weights come from a .basalt pack (`--pack`: the engine's own weights, MXFP8 dequantized) or from the release itself
 (`--checkpoint`: BF16 dense weights, the projections with block scales rounded to MXFP8 under them as the reference
-implementation does on load). The routed experts use each layer's pair of formats from the pack.
+implementation does on load). The routed experts are the release's MXFP4 in both.
 
     python tools/mistral5_reference.py --pack M.basalt --tokens 1,2,3 --generate 32           # greedy tokens
     python tools/mistral5_reference.py --pack M.basalt --cases cases.json --out ref.json       # prompts -> greedy ids
@@ -117,7 +117,7 @@ class PackWeights:
             if line.startswith("#") or not line.strip():
                 continue
             l, gu, d, off, blob = (int(x) for x in line.split())
-            self.elayers[l] = (off, blob, gu, d)
+            self.elayers[l] = (off, blob)
         self.emap = np.memmap(self.epath, dtype=np.uint8, mode="r", offset=self.eoff, shape=(self.esize,))
         self.gmap = np.memmap(self.gpath, dtype=np.uint8, mode="r")
 
@@ -148,21 +148,10 @@ class PackWeights:
         return torch.stack(out)
 
     def expert(self, layer: int, e: int, latent: int, ff: int):
-        from gguf_reader import BLOCK_GEOMETRY, GGML_TYPES
-        import ggufq
-
-        off, blob, up, dn = self.elayers[layer]
+        off, blob = self.elayers[layer]
         b = np.asarray(self.emap[off + e * blob: off + (e + 1) * blob])
-
-        def matrix(raw, fmt, rows, cols):
-            if GGML_TYPES[fmt] == "MXFP4":
-                return mxfp4_dequant(raw, rows, cols)
-            values = ggufq.dequantize(raw, ggufq.GGMLQuantizationType(fmt))
-            return torch.from_numpy(values.reshape(rows, cols))
-
-        block, size = BLOCK_GEOMETRY[GGML_TYPES[up]]
-        up_bytes = ff * (latent // block) * size
-        return matrix(b[:up_bytes], up, ff, latent), matrix(b[up_bytes:], dn, latent, ff)
+        up_bytes = ff * (latent // 32 * 17)
+        return mxfp4_dequant(b[:up_bytes], ff, latent), mxfp4_dequant(b[up_bytes:], latent, ff)
 
 
 class CheckpointWeights(PackWeights):

@@ -84,21 +84,6 @@ uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reser
     return reserve.copies + vram_floor + (uint64_t) std::max(spec.top_k, 1) * one_each;
 }
 
-bool ExpertTier::budget(uint64_t& free_bytes, uint64_t& total, std::string& why) const {
-    if (!s_.runtime_budget || !platform::gpu_memory_pages() || current_device_integrated())
-        return core::device_memory(-1, free_bytes, total, why);
-    size_t available = 0, bytes = 0;
-    const cudaError_t e = gpu_mem_info_after_reserve(free_floor_, &available, &bytes);
-    if (e != cudaSuccess) {
-        why = cudaGetErrorString(e);
-        return false;
-    }
-    // The slot and loan policies subtract the floor themselves.
-    free_bytes = available + free_floor_;
-    total = bytes;
-    return true;
-}
-
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = s_.gpus.cards.empty() ? 0 : s_.gpus.cards[0].device;
@@ -136,8 +121,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     } early_guard_release{early_vram_guard};
     uint64_t free_b = 0, total_b = 0;
     std::string why;
-    free_floor_ = (uint64_t) s_.vram_reserve_mib << 20;
-    if (!budget(free_b, total_b, why)) {
+    if (!core::device_memory(-1, free_b, total_b, why)) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
@@ -250,7 +234,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (s_.host.open && !s_.host.open(err)) return false;
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
     uint64_t avail = available();
-    if (unified && s_.host.open && budget(free_b, total_b, why)) {
+    if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
         main_homes = std::min(main_homes, main_homes_in(free_b));
         copies = std::min(copies, copies_in(free_b));
         if (cap_per_layer_ >= 0) {
@@ -336,7 +320,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
         avail = available();
-        if (unified && budget(free_b, total_b, why)) {
+        if (unified && core::device_memory(-1, free_b, total_b, why)) {
             main_homes = std::min(main_homes, main_homes_in(free_b));
             if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
         }
@@ -501,6 +485,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         file_ = std::move(*mf);
         platform::ram_guard_reclaim_view(file_.data(), file_.size());
     }
+    // The adapters using this tier apply the NVFP4 scale tail to all three projections during prefill.
+    auto uniform_scales = [&](int gu, int down) {
+        if ((gu == GGML_TYPE_NVFP4) == (down == GGML_TYPE_NVFP4)) return true;
+        err = "expert tier: prefill requires NVFP4 on all three projections or none";
+        return false;
+    };
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         // A layer with no expert blob (a model's dense lead layers, which the model itself never looks up) has no
@@ -511,7 +501,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             continue;
         }
         kernels::cpu::NativeFmt f;
-        if (!kernels::cpu::native_fmt(el.gu_type, el.d_type, s_.n_embd, s_.n_ff, f, err, el.clamp))
+        if (!uniform_scales(el.gu_type, el.d_type) ||
+            !kernels::cpu::native_fmt(el.gu_type, el.d_type, s_.n_embd, s_.n_ff, f, err, el.clamp))
             return false;
         f.gate_softcap = el.gate_softcap;
         f.up_softcap = el.up_softcap;
@@ -535,7 +526,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 const int up = from_spec ? (el.expert_up_type.empty() ? gu : el.expert_up_type[(size_t) e])
                                          : lay.up_type(l, e);
                 kernels::cpu::NativeFmt f;
-                if (!kernels::cpu::native_fmt(gu, dt, s_.n_embd, s_.n_ff, f, err, el.clamp, up)) return false;
+                if (!uniform_scales(gu, dt) ||
+                    !kernels::cpu::native_fmt(gu, dt, s_.n_embd, s_.n_ff, f, err, el.clamp, up)) return false;
                 f.gate_softcap = el.gate_softcap;
                 f.up_softcap = el.up_softcap;
                 f.gelu = el.gelu;
@@ -565,7 +557,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const uint64_t deduct = std::min(est_ram_bytes, committed_vmm);
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
     if (homes_.file > 0 && cover_ > 0) {
-        if (!reads_.open(s_.path, s_.fd, err)) return false;
+        // A layer split's stage or a tier with peer cards, sized by itself, takes the RAM the machine has left beside
+        // the reserve: refills read through the file cache would grow the cache into that reserve between requests (and
+        // the RAM guard then holds or stops them), so they go around it. With an explicit budget the room left is the
+        // user's to choose, and the reads stay cached and concurrent.
+        const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
+        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
@@ -703,8 +700,11 @@ int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64
     const double act_bytes = tokens > 0 ? (double) tokens * in_row : -1.0;
     const prefill::PeerShare* sh = share_for(layer);
     const double out_cap = (tokens > 0 && sh && sh->can_reduce(tokens)) ? (double) tokens * out_row : -1.0;
-    return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, (double) s_.layers[(size_t) layer].blob_bytes,
-                              in_row, out_row, lead, -1.0, act_bytes, out_cap);
+    const double blob = (double) s_.layers[(size_t) layer].blob_bytes;
+    const double cap_s = (sh && r.link1 > 0) ? (double) sh->stage_capacity() * blob / r.link1 : 0.0;
+    const double peer_lead = (lead > 0.0 && cap_s > 0.0) ? std::min(lead, cap_s) : 0.0;
+    return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, -1.0,
+                              act_bytes, out_cap, peer_lead);
 }
 
 void ExpertTier::release_peer_reduce() {

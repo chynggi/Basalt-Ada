@@ -59,6 +59,11 @@ struct Options : CommonOptions {
     bool peer_exclusive = false;
     /// The peer takes no prompt layers: long prompts are read entirely on the main card (--no-prompt-split).
     bool no_prompt_split = false;
+    /// --serve (opt-in): where to save what the adaptive tier learned, as a profile (the resident experts first,
+    /// then the routing counted since the start; the format of data/profiles); on QUIT and every
+    /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
+    std::string expert_profile_save;
+    double expert_profile_save_min = model::flag_default::expert_profile_save_every;
     /// Capture each layer as THREE graphs and time them from outside the capture, which is the only
     /// valid way to get a per-stage table on the real graph.  Prints and exits; it is a measurement, not a run.
     bool gpu_stages = false;
@@ -102,6 +107,7 @@ struct Options : CommonOptions {
     std::string dmtp;             ///< the pack whose `dmtp` section drafts T2..T7 behind the MTP's T1 (set beside `mtp`)
     std::string drafter;          ///< --drafter: mtp, dflash2 or dmtp (empty: the dmtp drafter on one card when the pack has it, else the block drafter, else the MTP)
     std::string dmtp_weights = "nvfp4";   ///< --dmtp-weights (A/B): bf16 or nvfp4, the DMTP drafter's projections
+    std::string draft_vocab;      ///< --draft-vocab FILE: the drafters' token list in place of the pack's mtp/draft_vocab
     int64_t mtp_window = model::flag_default::mtp_window;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// The finite draft window with the prompt split's 64-cell slack; zero when there is no finite window.
     int64_t prompt_split_finite_draft_rows() const {

@@ -188,11 +188,10 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
         launch_pdl(moe_plan_kernel<256>, dim3(1), dim3(256), smem(256), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr,
                    start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
     else {
-        // Only requests above the default shared-memory limit need device-specific opt-in.
-        if (smem(512) > 48 * 1024 - 256 &&
-            cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 512 * (16 + 18 * 4) + kPlanMaxPairs * 4) != cudaSuccess)
-            throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
+        static const bool wide = cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                      (int) smem(512) - (int) ((size_t) n * sizeof(int32_t)) +
+                                                          kPlanMaxPairs * (int) sizeof(int32_t)) == cudaSuccess;
+        if (!wide) throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
         launch_pdl(moe_plan_kernel<512>, dim3(1), dim3(512), smem(512), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr,
                    start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
     }

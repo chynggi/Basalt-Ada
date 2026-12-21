@@ -140,6 +140,8 @@ void test_native_variable_layout() {
             "native bounds check accepted an invalid layer or expert");
     require(source.reads() == 4, "invalid native lookups changed the read count");
 
+    const int32_t advised[] = {0, 1, 2};
+    source.advise_cpu(0, advised, 3);
     check_file_size_rejection(source, dir.path, layers, experts, total);
     create_experts(dir.path, total, {{layer0_bytes, 'c'}});
     err.clear();
@@ -147,6 +149,7 @@ void test_native_variable_layout() {
     require(opened, "source failed to reopen after size errors: " + err);
     const uint8_t* reopened = source.blob(1, 0);
     require(reopened && source.reads() == 1 && reopened[0] == 'c', "reopened native source kept stale state");
+    source.advise_cpu(1, advised, 3);
     source.close();
 }
 
@@ -291,6 +294,10 @@ void test_resident_lend_region() {
     require(budget_lend_room(experts + places, experts + places) == experts + places, "a budget holding both must keep it");
     require(budget_lend_room(3900, experts + places) == 3900, "a budget above both must give the lend region its rest");
     // the page-locked roof: 45% of total RAM caps the room; the lend region stays under it, or shrinks to fit
+    require(pinned_arena_roof(100, 100, 42) == 3 && pinned_arena_roof(2, 100, 42) == 2,
+            "top-up shares the complement roof and respects available room");
+    require(pinned_arena_roof(100, 100, 45) == 0 && pinned_arena_roof(100, 100, 60) == 0,
+            "a full or oversized complement cannot grow");
     require(pinned_arena_roof(100, 0) == 100, "no total RAM reading: the room stands");
     require(pinned_arena_roof(100, 64) == 28 && pinned_arena_roof(20, 64) == 20, "the roof is 45% of total, or the room if lower");
     {

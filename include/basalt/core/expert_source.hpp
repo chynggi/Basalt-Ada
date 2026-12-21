@@ -111,8 +111,8 @@ inline constexpr uint64_t kPinnedArenaRoofPercent = 45;
 
 /// The most one page-locked arena may take under the Windows driver model (Windows, and WSL2 through it):
 /// the RAM room the machine offers, capped at kPinnedArenaRoofPercent of its total RAM (0 total: no cap). The complement, the adaptive swaps' places and the prompt path's lend region all count
-/// against it.
-uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram);
+/// against it. A top-up shares the roof with the existing arena.
+uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram, uint64_t existing = 0);
 
 /// The adaptive tier swapped `in` into a GPU slot and `out` out of it: `out` takes `in`'s place in the compact copy
 /// (the caller copies out's bytes there).  False, and nothing changed, unless `in` is in the copy and `out` is not.
@@ -319,7 +319,7 @@ public:
 
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
-    uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
+    uint64_t pinned_bytes() const { return complement_pinned_ && !unpinned_ ? complement_pin_limit_ : 0; }
     uint64_t resident_bytes() const { return complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_allocation_pinned() const { return complement_allocation_.allocation_pinned(); }
@@ -418,6 +418,9 @@ public:
     void set_homes_reserve(uint64_t bytes) { homes_reserve_ = bytes; }
     /// The shape of the file cache the experts left in the file read through: the top-up leaves its floor free.
     void set_file_cache(const FileCache& c) { file_cache_ = c; }
+    /// Whether host VMM allocations for the cache complement map into every host-mappable GPU (true for cross-card
+    /// readers such as layer split; false when only the allocating main card reads it).
+    void set_complement_all_devices(bool all_devices) { complement_all_devices_ = all_devices; }
     /// Debug: whether `bytes` equal the expert's bytes in the model files.
     bool equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const;
     /// With the compact copy ready: blobs read from the mapped file since (what the plain mmap mode may read from
@@ -448,7 +451,7 @@ public:
 private:
     struct AdviseWorker;
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
-    mutable std::once_flag advise_once_;
+    mutable std::mutex advise_mu_;
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's exact bytes, and its offset in the mapped section: per expert for a v8 layer, else the slot stride.
     uint64_t blob_bytes_at(int64_t layer, int64_t expert) const {
@@ -483,6 +486,7 @@ private:
     std::vector<uint64_t> complement_slice_at_;
     std::vector<const uint8_t*> complement_slice_dev_;
     uint64_t complement_bytes_ = 0;
+    bool complement_all_devices_ = true;      ///< host VMM scope for complement_allocation_
     // the top-up region: offsets from complement_bytes_ on lie in it
     void* top_arena_ = nullptr;
     const uint8_t* top_device_ = nullptr;

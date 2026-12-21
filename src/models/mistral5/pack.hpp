@@ -3,7 +3,6 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cstdint>
@@ -71,7 +70,6 @@ struct TensorRef {
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
-    kernels::NativeExpertLayout layout;
 };
 
 struct Pack {
