@@ -1,6 +1,7 @@
 // tests/platform/memory_test.cpp - lock_resident on 256 MiB (or what the locked-memory limit allows), the RAM floor, the
 // file cache decisions and the read-ahead hint on a mapped file view (CPU only, no GPU, no model; one temp file).
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/load_pressure.hpp"
 #include "basalt/platform/working_set.hpp"
 
 #include "basalt/platform/file.hpp"
@@ -92,6 +93,17 @@ int ram_reserve_cases() {
     // A successful reading with no headroom must still reach the hard floor.
     fail |= capped_commit_available(gib(20), gib(4)) != gib(4);
     fail |= capped_commit_available(gib(4), gib(20)) != gib(4);
+    // #115: transient commit pressure during a Windows load, with plenty of physical RAM.
+    CommitRetry retry;
+    for (int i = 0; i < 20; ++i) fail |= !retry.defer(gib(52), 850ull << 20, gib(1));
+    fail |= retry.defer(gib(52), 850ull << 20, gib(1));   // sustained pressure
+    fail |= retry.defer(gib(52), gib(2), gib(1));        // page file grew
+    fail |= !retry.defer(gib(52), 850ull << 20, gib(1));
+    fail |= retry.defer(gib(52), 256ull << 20, gib(1));
+    fail |= retry.defer(gib(52), 0, gib(1));
+    fail |= retry.defer(850ull << 20, gib(4), gib(1));
+    fail |= retry.defer(850ull << 20, 800ull << 20, gib(1));
+    fail |= retry.defer(0, 0, 0);
     for (const auto avail : {capped_commit_available(gib(8), 0), capped_commit_available(0, gib(8))}) {
         const auto level = ram_level(avail, reserve, ram_hard_floor(reserve), {}, 0);
         const bool critical = level == RamLevel::Critical;

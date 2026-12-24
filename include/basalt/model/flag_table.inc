@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 25110daa06e9ef43b1a2f6fa5add5ee0218f3252c7b2b89a30ef52ab37874b53
+// table sha256 002d6940c0af48468bd3099695a367c158671d3079082c71dc44d6359fdf35f2
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -88,6 +88,11 @@ BASALT_FLAG(lang_mthr, "--lang-mthr", F64, true, false, 0x0, 0x0, 0, "", "", "ba
 BASALT_FLAG(lang_policy_dir, "--lang-policy-dir", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(lang_profile, "--lang-profile", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG_COMMAND(list_flags, "--list-flags")
+BASALT_FLAG(loop, "--loop", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(loop_depth, "--loop-depth", I64, false, false, 0x1, 0x7ff, 0, "", "", "basalt")
+BASALT_FLAG(loopcd_omega, "--loopcd-omega", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(loopcd_outlier_thresh, "--loopcd-outlier-thresh", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(loopcd_ref, "--loopcd-ref", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_new, "--max-new", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_running, "--max-running", Int, true, false, 0x140, 0x7ff, 0, "", "", "basalt")

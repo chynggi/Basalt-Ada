@@ -246,16 +246,16 @@ Flow Request::restore() {
     if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
     if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {
         runtime_.shed_if_low();
-        if (runtime_.ram_low_steady) {
-            uint64_t avail = 0, floor = 0;
-            (void) basalt::platform::ram_guard_level(&avail, &floor);
+        // Shedding can already have restored the guard. Use the same sample for the decision and its message.
+        uint64_t avail = 0, floor = 0;
+        if (basalt::platform::ram_guard_level(&avail, &floor) == basalt::platform::RamLevel::Ok) {
+            runtime_.ram_low_steady = false;
+        } else if (runtime_.ram_low_steady) {
             basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard), as through the last wait: "
                               "the request starts without waiting", (unsigned long long) (avail >> 20),
                               (unsigned long long) (floor >> 20));
         } else if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
                                                           n - resume)) {
-            uint64_t avail = 0, floor = 0;
-            (void) basalt::platform::ram_guard_level(&avail, &floor);
             basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard): the request waits up "
                               "to %llu s", (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20),
                               (unsigned long long) (basalt::platform::kRamAdmitWaitMs / 1000));

@@ -69,12 +69,13 @@ def gib(mib: int) -> str:
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix")
+    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix", "request_id")
 
     def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = ""):
         self.svc, self.holds, self.state, self.error, self.at = svc, holds, WAITING, None, time.time()
         self.replica, self.generation, self.session = svc, generation, session
         self.prefix = prefix[:POOL_PREFIX_CHARS]
+        self.request_id = None
 
 
 def load_failure(name: str, e: Exception) -> Exception:
@@ -312,11 +313,13 @@ class Router(RouterStatus):
             out["paused"] = True
         return out
 
-    def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "") -> Turn:
+    def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "",
+             request_id: str | None = None) -> Turn:
         """Take a turn for a model. Select the generation replica when the turn is granted."""
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
             session and svc in self.pools) else None
         turn = Turn(svc, generation=generation, session=key, prefix=prefix)
+        turn.request_id = request_id
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")

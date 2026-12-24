@@ -345,17 +345,29 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
 bool ExpertTier::land_ram(std::string& err) {
     if (!ram_queued_) return true;
     if (cover_ > 0) {
-        uint64_t host_pinned = 0;
-        for (const auto& a : ram_allocations_)
-            if (a.allocation_pinned()) host_pinned += a.capacity();
         ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
-        if (host_pinned)
-            basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
+        // Count the usable spans. Host VMM rounds capacity up to whole pages.
+        uint64_t pinned = 0, pageable = 0, vmm = 0;
         int unpinned = 0;
-        for (const core::RamPin& p : ram_pins_) unpinned += p.registered_bytes == 0;
-        if (unpinned > 0)
-            basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, n_layers_,
-                              ram_pins_[(size_t) n_layers_ - 1].lock_note.c_str());
+        const core::RamPin* first = nullptr;
+        for (size_t i = 0; i < ram_pins_.size(); ++i) {
+            const auto& a = ram_allocations_[i];
+            const auto& pin = ram_pins_[i];
+            const uint64_t used = std::min<uint64_t>(a.bytes(), pin.registered_bytes);
+            pinned += used;
+            pageable += a.bytes() - used;
+            if (a.allocation_pinned()) vmm += used;
+            if (used < a.bytes()) {
+                ++unpinned;
+                if (!first) first = &pin;
+            }
+        }
+        constexpr double GiB = 1073741824.0;
+        basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned (%.2f GiB through host VMM), %.2f GiB pageable",
+                          pinned / GiB, vmm / GiB, pageable / GiB);
+        if (first)
+            basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers partly or fully pageable, first lock: %s",
+                              unpinned, n_layers_, first->lock_note.c_str());
         // Pinned past what the driver backs, the runtime stops answering on every card, and returning the pages does not
         // bring it back: the start ends here rather than at the first request.
         std::vector<int> cards{-1};   // the main card is the current one

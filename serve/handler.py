@@ -20,7 +20,7 @@ from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStar
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
 from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, origin_allowed, page_origin,
                             peer_of, remote_reason, url_host)
-from serve.live import AnswerNowRefused
+from serve.live import AnswerNowRefused, request_fields
 from serve.monitor import clear as clear_monitor, gather
 from serve.prompt import ContextOverflow
 from serve.router import POOL_PREFIX_CHARS, Router
@@ -258,7 +258,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             break
                     prefix = "".join(chunks)
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
-                                    prefix=prefix)
+                                    prefix=prefix, request_id=live.id if live else None)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
                 while not router.wait(self.turn, router.poll_s(self.turn, TURN_POLL_S)):
@@ -523,6 +523,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 with shown.status_lock:
                     s = dict(shown.status)
                     live = list(shown.live_reqs.values())
+                    if live or s.get("busy"):
+                        current = live[-1][0] if live else shown.status
+                        s.update(request_fields(shown.slot_requests.get(id(current))))
                     if live:                          # batch mode: self.status is a start-time copy;
                         st = dict(live[-1][0])        # serve the newest request
                         st.setdefault("started", shown.status.get("started"))

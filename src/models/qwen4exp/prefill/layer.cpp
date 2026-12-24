@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
@@ -53,6 +54,25 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
+    const auto& la = basalt::kernels::loop_adapter();
+    const bool looped = la.loaded();
+    const basalt::kernels::LoopStep* lstep = looped ? &la.step(cur_step) : nullptr;
+    if (looped && lstep->has_mixer) {
+        const int mi = la.mixer_index(l);
+        if (mi < 0) { err = "prefill: invalid loop mixer index"; return false; }
+        const int64_t rk = la.rank();
+        basalt::kernels::loop_mixer_prep_bf16(m.loop_mprev, la.d_mix_norm[(size_t) mi], m.loop_cat16, HC, N, T, EPS, m.cs);
+        m.gemm.bf16(m.loop_cat16, la.d_mix_a[(size_t) mi], m.loop_mid, T, rk, D);
+        basalt::kernels::loop_f32_to_bf16(m.loop_mid, m.loop_mid16, T * rk, m.cs);
+        m.gemm.bf16(m.loop_mid16, la.d_mix_b[(size_t) mi], m.loop_delta, T, D, rk);
+        r_widen(m.Rb, T * D, m.cs);
+        basalt::kernels::loop_mixer_finish(m.R, m.loop_delta,
+                                           la.d_mix_one_plus_dkappa_eff[(size_t) lstep->pass][(size_t) mi],
+                                           la.d_mix_gamma_eff[(size_t) lstep->pass][(size_t) mi],
+                                           m.R, HC, N, T, la.delta_rms_match(), EPS, m.cs);
+        r_narrow(m.Rb, T * D, m.cs);
+        normed = false;
+    }
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -126,7 +146,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
                         (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
-        if (tap >= 0) {   // the chunk's last rows
+        if (tap >= 0 && (!looped || lstep->is_final_pass)) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
             if (owner.df_tap_hc_mean_)
                 basalt::kernels::hc_mean_bf16_to_f32_strided(m.Rb + (size_t) (T - nt) * D,
@@ -147,8 +167,12 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)
         const int64_t nl = half == 0 ? l : l + 1;
-        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
-                          !(half == 1 && basalt::kernels::cvec().covers(l));
+        bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
+                    !(half == 1 && basalt::kernels::cvec().covers(l));
+        if (looped && half == 1) {
+            const bool next_mixer = (cur_step + 1 < la.n_steps()) && la.step(cur_step + 1).has_mixer;
+            if (lstep->is_prelude_end || lstep->is_core_end || next_mixer) fuse = false;
+        }
         if (fuse) {
             const core::LayerView vn(*m.wt, nl);
             const char* pn = half == 0 ? "hc_ffn_" : "hc_attn_";
@@ -184,7 +208,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the
     // final norm), what the drafter's context rows hold at their positions
     // (the model's last layer, not this stage's: a prompt split's first stage ends at LE < n_layers, #2082)
-    if (owner.df_taps_ != nullptr)
+    if (owner.df_taps_ != nullptr && (!looped || lstep->is_final_pass))
         for (size_t k = 0; k < owner.df_layers_.size(); ++k)
             if ((int) k == last_layer_tap_slot(l, g.n_layers, owner.df_layers_)) {
                 const int64_t nt = owner.dflash2_tap_rows(T);

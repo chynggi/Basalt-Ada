@@ -1,11 +1,13 @@
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -112,7 +114,11 @@ bool Prefill::Run::Chunk::execute() {
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
-    for (int64_t l = LB; l < LE; ++l) {
+    const auto& la = basalt::kernels::loop_adapter();
+    const int64_t last = la.loaded() ? la.n_steps() : LE;
+    for (int64_t step = LB; step < last; ++step) {
+        cur_step = step;
+        const int64_t l = la.loaded() ? la.step(step).phys_layer : step;
         // As at the chunk boundaries, and without it a one-chunk read's layers have no bounded interval - the
         // chunk loop's drain ran before any of them.
         if (!core::cuda_drain_error("an error was first seen between the prompt read's layers")) {
@@ -136,6 +142,55 @@ bool Prefill::Run::Chunk::execute() {
                 // process - the server restarts it on the next request, as after any error exit
                 if (!core::cuda_checkpoint(what)) core::end_engine(1);
             }
+        }
+        if (!la.loaded()) continue;
+        const auto& st = la.step(step);
+        if (st.is_prelude_end) {
+            r_widen(m.Rb, T * D, m.cs);
+            if (cudaMemcpyAsync(m.loop_anchor, m.R, (size_t) T * D * sizeof(float),
+                                cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                err = "prefill: loop anchor copy failed";
+                return false;
+            }
+            r_narrow(m.Rb, T * D, m.cs);
+        }
+        if (st.is_core_end) {
+            r_widen(m.Rb, T * D, m.cs);
+            if (st.pass == 0 && la.loopcd_omega() != 0.0f && m.loop_m0 != nullptr) {
+                if (cudaMemcpyAsync(m.loop_m0, m.R, (size_t) T * D * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                    err = "prefill: loop m0 copy failed";
+                    return false;
+                }
+            }
+            if (st.pass == la.num_passes() - 1 && la.loopcd_omega() != 0.0f) {
+                const float* m_ref = la.loopcd_ref_penult() ? m.loop_mprev : m.loop_m0;
+                basalt::kernels::loop_cd_hidden(m.R, m_ref, m.R, HC, N, T, la.loopcd_omega(), true,
+                                                la.loopcd_outlier_thresh(), EPS, m.cs);
+            }
+            if (st.pass + 1 < la.num_passes()) {
+                if (cudaMemcpyAsync(m.loop_mprev, m.R, (size_t) T * D * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                    err = "prefill: loop mprev copy failed";
+                    return false;
+                }
+                const int next_pass = st.pass + 1;
+                const int64_t rk = la.rank();
+                float* rms_a = m.loop_rms;
+                float* rms_s = m.loop_rms + (size_t) T * HC;
+                basalt::kernels::loop_entry_prep_bf16(m.loop_anchor, m.loop_mprev, la.d_entry_norm_a,
+                                                      la.d_entry_norm_s, m.loop_cat16, rms_a, rms_s, HC, N, T, EPS,
+                                                      m.cs);
+                m.gemm.bf16(m.loop_cat16, la.d_entry_a, m.loop_mid, T, rk, 2 * D);
+                basalt::kernels::loop_f32_to_bf16(m.loop_mid, m.loop_mid16, T * rk, m.cs);
+                m.gemm.bf16(m.loop_mid16, la.d_entry_b, m.loop_delta, T, D, rk);
+                basalt::kernels::loop_entry_finish(m.loop_anchor, m.loop_mprev, la.d_entry_norm_s, rms_a, rms_s,
+                                                   m.loop_delta, la.d_entry_gs_tanh[(size_t) next_pass],
+                                                   la.d_entry_gm_eff[(size_t) next_pass], m.R, HC, N, T,
+                                                   la.delta_rms_match(), EPS, m.cs);
+                normed = false;
+            }
+            r_narrow(m.Rb, T * D, m.cs);
         }
     }
     return true;

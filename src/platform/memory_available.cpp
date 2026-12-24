@@ -2,6 +2,7 @@
 // This file: the memory the host can give (the cgroup and /proc readers), the RAM budget, the memory watchdog and the
 // RAM guard.
 #include "memory_internal.hpp"
+#include "basalt/platform/load_pressure.hpp"
 
 namespace basalt::platform {
 
@@ -14,20 +15,20 @@ uint64_t less_cma(uint64_t avail, uint64_t cma_free, uint64_t cma_total) {
 
 #if defined(_WIN32)
 namespace {
-/// Available memory after the commit cap and total physical RAM in bytes. A failed query returns two zeros.
-void memory_status(uint64_t& avail, uint64_t& total) {
+/// Free physical RAM and remaining commit from the same Windows reading, in bytes.
+bool memory_status(uint64_t& physical, uint64_t& commit) {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
-    if (!GlobalMemoryStatusEx(&ms)) { avail = 0; total = 0; return; }
-    avail = capped_commit_available((uint64_t) ms.ullAvailPhys, (uint64_t) ms.ullAvailPageFile);
-    total = (uint64_t) ms.ullTotalPhys;
+    if (!GlobalMemoryStatusEx(&ms)) return false;
+    physical = ms.ullAvailPhys;
+    commit = ms.ullAvailPageFile;
+    return true;
 }
 
 // The OS's own reading, before a container limit lowers it (available_memory).
 uint64_t os_available_memory() {
-    uint64_t avail = 0, total = 0;
-    memory_status(avail, total);
-    return avail;
+    uint64_t physical = 0, commit = 0;
+    return memory_status(physical, commit) ? capped_commit_available(physical, commit) : 0;
 }
 uint64_t os_pinnable_memory() { return os_available_memory(); }
 }  // namespace
@@ -143,6 +144,8 @@ struct LoadMemorySample {
     uint64_t host_available = 0;
     const char* source = "OS";
     std::filesystem::path group{};
+
+    uint64_t commit = ~uint64_t(0);
 
     void limited_by(uint64_t room, uint64_t available, const char* metric, const std::filesystem::path& path) {
         if (room >= available || room >= floor) return;
@@ -277,6 +280,13 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
 }
 
 uint64_t sample_available_memory(LoadMemorySample* sample = nullptr) {
+#if defined(_WIN32)
+    if (sample) {
+        if (!memory_status(sample->host_available, sample->commit)) return 0;
+        if (sample->commit < sample->host_available) sample->source = "Windows commit";
+        return capped_commit_available(sample->host_available, sample->commit);
+    }
+#endif
     HostMemory m;
     if (read_host_available_memory(m, "", "", "", sample)) return m.available;
     const uint64_t available = os_available_memory();
@@ -336,6 +346,7 @@ struct MemoryWatchdog {
             stop = false;
         }
         thread = std::thread([this, floor_bytes] {
+            CommitRetry retry;
             for (;;) {
                 {
                     std::lock_guard<std::mutex> lk(wait_mu);
@@ -345,7 +356,8 @@ struct MemoryWatchdog {
                 LoadMemorySample sample{floor_bytes};
                 const uint64_t avail = sample_available_memory(&sample);
                 if (crash_in_progress()) return;
-                if (avail > 0 && avail < floor_bytes) {
+                const bool defer = retry.defer(sample.host_available, sample.commit, floor_bytes);
+                if (avail > 0 && avail < floor_bytes && !defer) {
                     const auto group = sample.group.string();
                     const uint64_t reserve = ram_reserve();
                     basalt::log::info("basalt", "RAM load check: %llu MiB available (%s%s%s), %llu MiB on host, "
@@ -353,9 +365,15 @@ struct MemoryWatchdog {
                                       (unsigned long long) (avail >> 20), sample.source, group.empty() ? "" : " at ",
                                       group.c_str(), (unsigned long long) (sample.host_available >> 20),
                                       (unsigned long long) (floor_bytes >> 20), (unsigned long long) (reserve >> 20));
-                    basalt::log::error("basalt", "%s",
-                                       ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
-                                                             reserve).c_str());
+                    if (sample.commit < sample.host_available) {
+                        basalt::log::error("basalt", "Low Windows commit headroom while loading (%llu MiB of physical RAM free)%s. "
+                                           "Check the page file and free disk space or close other applications.",
+                                           (unsigned long long) (sample.host_available >> 20), commit_headroom_note().c_str());
+                    } else {
+                        basalt::log::error("basalt", "%s",
+                                           ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
+                                                                 reserve).c_str());
+                    }
                     std::fflush(basalt::log::stream());
                     if (crash_in_progress()) return;
                     hard_exit(1);

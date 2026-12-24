@@ -91,7 +91,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
   of up to 16,384 rows. With layer staging, up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
-  once for the pass while each chunk keeps its own residual streams and positions.
+  once for the pass while each chunk keeps its own residual streams and positions. If even one chunk cannot fit,
+  the engine halves its width and tries to fit the extra streams again at that width.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
@@ -120,7 +121,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
   When experts keep homes on the main card, the tier reserves room for at least an 8,192-row chunk plus the staging of
   the experts off the card (two layers' copies ahead), as DeepSeek41 and ERNIE55 do for their homes, and
-  elastic KV growth leaves that room free above `--vram-reserve-mib`, less what an open prompt's buffers already hold;
+  elastic KV growth tries to leave that room free above `--vram-reserve-mib` (less what an open prompt's buffers already
+  hold), shrinking cached copies first, and uses that room down to `--vram-reserve-mib` rather than refusing a
+  conversation when no borrowable copies remain;
   16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
   exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
@@ -139,13 +142,17 @@ The v15 Mistral format: `[SYSTEM_PROMPT]`, the tools as JSON in `[AVAILABLE_TOOL
 `[MODEL_SETTINGS]` before the first user turn, `[INST]` user turns, the reply's reasoning between `[THINK]` and `[/THINK]`,
 tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS]`. Earlier replies keep their reasoning.
 Consecutive user messages are one `[INST]` turn and consecutive assistant messages one reply, their texts a blank line
-apart. A user turn of text and then one picture is rendered with the picture first.
+apart. A user turn of text and then one picture is rendered with the picture first. A system message after the first is a
+`[SYSTEM_PROMPT]` of its own in its place, also after a reply or a tool result, where the release's tokenizer refuses one.
 
 - Reasoning effort: `low`, `high` (the default) and `max`. `minimal` is `low`, `medium` is `high`, `xhigh` is `max`. The
   model always reasons first; `none` asks for `low`.
 - Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
-  call for the model; `none` leaves the tools out of the prompt.
+  call for the model; `none` leaves the tools out of the prompt. In a stream, each call is sent when the next call
+  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
+  to answer text. The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
+  While a call is buffered, Chat Completions sends empty deltas and Messages sends `ping` events to keep the stream alive.
 - Structured output: a `json_schema` response format writes the request's schema into `[MODEL_SETTINGS]` beside the effort,
   and `json_object` the schema of any object or array, as the release's tokenizer does. The grammar holds the reply to the
   format as before.
@@ -181,6 +188,16 @@ use one peer. A layer split (`--gpu-mode split`) is not available, and a start t
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
+
+On Windows, check **Task Manager → Performance → Memory → Committed** when loading stops with free RAM
+remaining. The second number is the current commit limit. Leave room for the engine, the driver and other
+applications. A system-managed page file needs free disk space to grow. The load watchdog allows up to two
+seconds for a temporary commit shortage to clear while physical RAM stays above its floor and commit headroom
+exceeds a quarter of that floor. The planner counts only the commit space currently available.
+
+The `RAM expert tier` startup line reports CUDA-pinned and pageable GiB. The Windows pin budget includes
+a safety ceiling of half physical RAM across cards and a margin of 3 GiB for a private mapping. Shared
+mappings have a separate margin. A larger page file does not raise this pin ceiling.
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
 (`(free - 512 MiB) x 24`). A peer filled to its reserve leaves room for only part of the RAM tier, and the layers left pageable

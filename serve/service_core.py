@@ -356,9 +356,10 @@ class ServiceCore:
         self.rate = collections.deque(maxlen=RATE_SAMPLES)   # (time, generated) samples
         # parallel mode: each running request's own status and rate window; self.status shows the newest
         self.live_reqs: dict[int, tuple[dict, collections.deque]] = {}
+        self.slot_requests = {}                         # id(status) -> LiveRequest, outside the serialized status
         self.request_ctx = threading.local()            # .path, .model: the API path and model name of this request
         self.slot_last: dict[int, dict] = {}            # per slot: context held and draft counts of its last request
-        self.waiting: dict[int, dict] = {}              # single stream: requests waiting for the turn
+        self.waiting: dict[int, dict] = {}              # requests waiting for the VRAM gate or the FIFO
         self.best: dict[str, dict] = {}                 # fastest whole request of this engine: "decode", "prefill"
         self._best_gen = getattr(self.engine, "gen", 0)  # the engine process the figures came from
         self.pool_gpu = None

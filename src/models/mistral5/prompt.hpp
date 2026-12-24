@@ -81,6 +81,8 @@ public:
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
+    /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
+    bool restore_tier(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
@@ -117,7 +119,6 @@ private:
     uint8_t* file_buf_ = nullptr;   // pinned [2][stage_n_] for the settled tier's SSD reader
     int64_t used_ = 0, transfers_ = 0, file_count_ = 0;
     cudaError_t alloc_all();
-    bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
 

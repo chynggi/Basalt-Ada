@@ -11,6 +11,26 @@ or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafte
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
 tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
 
+### Dense STQ-Trellis
+
+Muse Glimmer can load Basalt dense STQ-Trellis (`PAIR1`) packs. Attention and MLP projections can use per-matrix rates from
+1.50 to 4.00 bits per weight. The token embedding, output head, norms, vision tower and optional drafter use the release
+formats. A layer's three MLP projections use PAIR1 together or use NVFP4 together.
+
+On Ada, decode and prompt use FP16 tensor-core products with on-the-fly trellis decoding. The same pack can run with
+continuous batching, DFlash 2, vision and split GPUs. Single-card fit depends on the pack's rates, context, KV format and
+whether the drafter is loaded. STQ uses plain decode by default. Add `--spec 16` to load a bundled drafter.
+See the [pack format](../model-file/museglimmer.md#stq-packs) and
+[arithmetic](../precision/museglimmer.md#stq-packs).
+
+For a 12 GB card, start with `2.00bpw-Attn2.50` (7.54 GiB of text weights) and an 8K context.
+The `2.50bpw-Attn3.00` pack needs 9.00 GiB for text weights before KV and workspace.
+[Published packs](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt)
+
+```sh
+basalt serve Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt --max-context 8192 --kv int8 --spec 0 --vram-reserve-mib 384
+```
+
 ### GGUF on Ada
 
 Convert a single [Unsloth Glimmer 1.5 30B GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)
@@ -136,7 +156,8 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
-pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
+pass. NVFP4 packs with a drafter default to `--spec 16`. GGUF and STQ packs default to `--spec 0`.
+When enabled, a window checks the drafts against the target,
 so greedy output is the target's token for token.
 
 ## Images and video
@@ -145,8 +166,9 @@ so greedy output is the target's token for token.
 second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
 stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
 model budgets beside its caches. When this space holds GGUF weights, encoding borrows it and
-restores the weights at the same addresses before text resumes. Pictures are sized and cut as Meta's
-processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
+restores the weights at the same addresses before text resumes. The encoder modules can use up to half of the
+card's reserve. The rest stays available for graphs and scratch. Pictures are sized and cut as Meta's
+processor does (cells of 56 pixels). A video is sampled at 2 frames a second (at most 600), each two-frame group one picture
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
 ([video](../running.md#video)).
 

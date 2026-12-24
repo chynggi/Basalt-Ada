@@ -126,6 +126,11 @@ class Channels:
                 self._drop_tag(entry)
             elif state0 == "call" and entry is not None:
                 self._drop_tag(entry)
+                # Glimmer emits the call at </atem:invoke>. Its outer close can
+                # arrive afterwards, before EOM and another (possibly cut) call.
+                if (not shows and self.calls and self.last == ("tool", self.calls - 1)
+                        and "".join(e["token"] for e in self.pending).strip() == "</atem:function_calls>"):
+                    return self._flush("tool_call", self.calls - 1)
             entry = None                                 # a block's close (or an unclosed block's next header)
         elif state0 in _FRAMING_STATES:
             if state1 not in _FRAMING_STATES:
@@ -155,8 +160,10 @@ class Channels:
         self.calls += sum(ev.kind == "tool_call" for ev in evs)
         return out
 
-    def finish(self, evs) -> list[tuple]:
-        """The parser's last events: the entries still waiting go with them, else with the last call or the answer."""
+    def finish(self, evs, *, dropped_call: bool = False) -> list[tuple]:
+        """The parser's last events: the entries still waiting go with them, else with the last call or the answer.
+        `dropped_call`: the parser ended inside a tool call and dropped it rather than reporting a call or text, so
+        its buffered tokens do not belong to `content` or to an earlier completed call."""
         shows = [ev for ev in evs if ev.text or ev.kind in ("tool_start", "tool_call")]
         if shows:
             if self.frame:
@@ -164,6 +171,9 @@ class Channels:
                 self.frame.clear()
             return self._flush(shows[0].kind)
         self.frame.clear()
+        if dropped_call and self.last != ("tool", self.calls):
+            self.pending.clear()
+            return []
         if self.pending and self.last is not None and self.last[0] == "tool":
             return self._flush("tool_call", self.last[1])  # a call's closing markup after its event
         return self._flush("content") if self.pending else []

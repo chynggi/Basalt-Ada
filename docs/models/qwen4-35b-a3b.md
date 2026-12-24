@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B
 
 Qwen's first Qwen4 release, on the Qwen4-Exp architecture (`qwen4exp`, the one [Flash-Next](qwen38-flash-next.md) runs) at its own
-widths. Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others:
+widths. Run `basalt serve PACK` on an Ada GPU. What it supports next to the others:
 [models](index.md). Rounding and quality: [precision](../precision/qwen4-35b-a3b.md).
 
 ## Pack
@@ -102,6 +102,23 @@ Given on the command line or in a config file ([configuration](../configuration/
 ```sh
 bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple-io ram --vision dynamic
 ```
+
+## Looped-Qwen4 adapters
+
+To repeat the adapter's core layers, give `--loop` the directory containing
+`loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`. For example, with a two-pass MLX adapter:
+
+```sh
+basalt serve PACK --loop models/loop/mlx/default_t2 --max-running 1 --spec 0
+```
+
+The adapter sets the pass count. A three-pass adapter can also run with `--loop-depth 2`, but its gates
+were trained for three passes. Each pass shares the model weights and needs its own recurrent state and
+attention cache. Use one GPU and one active request, with KV on the card and disk conversation caching off.
+
+LoopCD is off by default. A nonzero `--loopcd-omega` enables guidance on the final pass.
+`--loopcd-ref first` uses the first pass as the reference and `--loopcd-ref penult` uses the previous pass.
+`--loopcd-outlier-thresh` controls the outlier guard. Its default is 8 and zero disables the guard.
 
 ## Memory and cards
 

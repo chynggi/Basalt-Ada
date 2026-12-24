@@ -118,11 +118,12 @@ bool host_pin_budget(uint64_t& limit, std::string& why) {
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices) {
     const bool known = query_host_pin_budget(limit, why, /*current_only=*/!all_devices);
     if constexpr (platform::kBoundHostRegistration) {
-        // WDDM caps per-adapter shared system-memory commit at 50% of physical RAM even when DXGI Budget reports higher.
+        // Our WDDM safety ceiling also applies when DXGI reports a larger non-local budget.
         const uint64_t half_ram = platform::total_physical_memory() / 2;
         if (half_ram > 0 && (!known || half_ram < limit)) {
             limit = half_ram;
-            if (why.empty()) why = "WDDM 50% physical RAM shared-memory cap";
+            if (!why.empty()) why += ", ";
+            why += "50% physical RAM safety cap";
         }
         return known || half_ram > 0;
     }
@@ -614,7 +615,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         "RAM allocation",
                         "host VMM cap reached on %s (%.2f GiB pinned, %.2f GiB limit; %s); keeping remaining spans pageable",
                         track_name().c_str(), (double) track.pinned / 1073741824.0,
-                        (double) (track.budget_known ? track.initial_budget : cur_safe) / 1073741824.0,
+                        (double) (track.pinned + remaining / granularity * granularity) / 1073741824.0,
                         detail.c_str());
                 }
             }

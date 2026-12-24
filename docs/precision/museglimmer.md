@@ -109,3 +109,16 @@ PPL ratio 1.071 +- 0.002. With `--kv nvfp4` the same rows score mean KLD 0.0538 
 1.077 +- 0.002 (chat 0.0636 / 91.37%, code 0.0311 / 95.70%, long 0.0567 / 93.76%, multi 0.0648 / 91.64%, reason 0.0132 /
 97.45%, tools 0.0119 / 97.78%). The reference is in the
 [quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main).
+
+## STQ packs
+
+Dense STQ-Trellis projections are stored as PAIR1 rates from 1.50 to 4.00 bits per weight.
+Decode rotates the activations with Hadamard-128, scales each block of 128 values for FP16 tensor-core
+accumulation and folds the partial sums in FP32. Prompt uses FP16 tensor-core inputs with FP32 accumulation
+on Ada. Both paths decode weights from the trellis as they multiply. Prompt scratch reuses attention
+buffers during the MLP.
+
+On Ada, the published `2.00bpw-Attn2.50` pack scored mean KLD 0.2571 ± 0.0240, top-1 agreement
+84.68 ± 1.34%, and a PPL ratio of 1.322 ± 0.036 against the BF16 model in the
+[quality smoke slice](quality-suite.md#smoke-slice) (21 conversations, 20,894 assistant rows, `--kv fp16 --spec 0`,
+2,000 bootstrap resamples).

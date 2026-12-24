@@ -167,8 +167,6 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         emb = getattr(self.embeddings, "path", None)
         # identity token: only a DONE line replaces engine.last, so a request without one records no stale figures
         engine_last0 = getattr(self.engine, "last", None)
-        counted_last = engine_last0                     # the `last` whose windows are in st: a pass without a DONE adds none
-        timed_last = engine_last0                       # the `last` whose decode time is in st
         path = getattr(self.request_ctx, "path", None)   # the API path serving this request
         # parallel requests keep their own status and rate window; otherwise self.status / self.rate
         par = bool(getattr(self.engine, "batch", 0))
@@ -182,10 +180,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         kv_refused = None                               # "admit" or "grow": the KV pool had no room for it
         with self.status_lock:
             self.status["queued"] += 1
-            if not par:
-                self.waiting[id(wait_key)] = {"api": "anthropic" if path == "/v1/messages" else "openai",
-                                              "model": getattr(self.request_ctx, "model", None) or self.model,
-                                              "prompt_tokens": len(ids), "started": time.time()}
+            self.waiting[id(wait_key)] = {"api": "anthropic" if path == "/v1/messages" else "openai",
+                                          "model": getattr(self.request_ctx, "model", None) or self.model,
+                                          "prompt_tokens": len(ids), "started": time.time(), "live": live}
         try:
             turn = contextlib.ExitStack()
             if not (yield from self._wait_turn(cancel, wait_key, turn)):    # cancelled while queued
@@ -194,7 +191,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                 return
             with turn:
                 try:
-                    self._start_request(st, rate, par, wait_key, path, ids, max_new)
+                    self._start_request(st, rate, par, wait_key, path, ids, max_new, live)
                     # restart a dead or unloaded engine; parallel requests serialize this start on the fifo
                     try:
                         with (self.fifo if par else contextlib.nullcontext()):
@@ -355,7 +352,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     answered = True
                                 if lp_channels is not None:
                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
-                                    for item in lp_channels.token(lp, state0, parser.state, evs, held_chars=len(hold.text)):
+                                    # When a tool call finishes leaving buffered text (e.g., the next call's opener),
+                                    # keep those trailing chars in pending for the next channel instead of gluing them
+                                    # onto the completed call.
+                                    held = len(hold.text) + (
+                                        len(parser.buf) if state0 == "call" and parser.state == "content"
+                                        and any(ev.kind == "tool_call" for ev in evs) else 0)
+                                    for item in lp_channels.token(lp, state0, parser.state, evs, held_chars=held):
                                         yield "logprobs", item
                                 self._note(n, evs, st, rate)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
@@ -469,13 +472,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 self._say_died(e)
                                 if not leaving and not cancel.is_set():
                                     raise
-                        run_last = getattr(self.engine, "last", None)
+                            run_last = getattr(self.engine, "last", None)
+                            self._count_pass(st, run_last, pass_last0, n - n_pass0)
                         rest_of_ctx = is_rest_of_ctx()
                         pass_cap, room_left, pass_hit_cap = pass_effective(
                             self.engine, pass_last0, cap, max_new, n, len(seg),
                             rest_of_ctx=rest_of_ctx, drained=drained,
                         )
-                        counted_last, timed_last = self._count_pass(st, run_last, counted_last, timed_last, n - n_pass0)
                         if isinstance(run_last, dict) and run_last is not engine_last0 and run_last.get("finish") in ("error", "room"):
                             finish = "error"          # the engine ended the request itself
                             if run_last.get("finish") == "room":
@@ -620,7 +623,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                     if live is not None:            # generation is over: answer now hears "finished" from here on
                         live.state = "finished"
                     timings = self._settle_request(
-                        st, par, path, ids=ids, n=n, finish=finish, cancel=cancel, engine_last0=engine_last0,
+                        st, par, path, ids=ids, n=n, finish=finish, cancel=cancel,
                         before=before, reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
                         admitted=stamps.get("admitted"), kv_refused=kv_refused,
                         cut_thinking=finish == "length" and parser.state == "reasoning",
@@ -628,9 +631,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
+        in_call = not parser_done and parser.state == "call"
         if parser_done:
             last_evs = deferred_evs
-        elif finish == "length" and isinstance(parser, OutputParser):
+        elif finish == "length" and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
             last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
         else:
             last_evs = cut(parser.finish())
@@ -640,7 +644,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         if lp_channels is not None:
             if stops is not None and stops.hit is not None:
                 lp_channels.pending.clear()             # the stop string's tokens: not in the answer
-            for item in lp_channels.finish(last_evs):
+            for item in lp_channels.finish(last_evs, dropped_call=in_call):
                 yield "logprobs", item
         for ev in last_evs:
             yield "event", ev

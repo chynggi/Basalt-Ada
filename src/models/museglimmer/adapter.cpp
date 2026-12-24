@@ -105,7 +105,9 @@ private:
         core::ModelFile file;
         std::string err;
         const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
-        if (automatic && kv && kv->get("museglimmer.native_gguf") && kv->get("museglimmer.native_gguf")->b) return 0;
+        // The compressed packs target small cards. Keep the optional drafter out of the default memory plan.
+        const auto* native = kv ? kv->get("museglimmer.native_gguf") : nullptr;
+        if (automatic && kv && ((native && native->b) || file.meta().get("stq"))) return 0;
         const core::Json* n = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
         return n ? std::min(kRows, (int) n->num()) : 0;
     }

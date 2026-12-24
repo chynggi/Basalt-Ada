@@ -214,6 +214,21 @@ release-vram-commit.help = "--serve, Windows: release eligible large GPU evictio
 release-vram-commit.doc = {type = "switch", default = "off", text = "Flash-Next only, Windows. Release eligible GPU eviction backing allocations of at least 64 MiB created after context setup once the model is loaded and between requests. If another program then pushes the engine's VRAM out, the engine can hang."}
 max-running.flag = {value = "N", type = "int", min = 0, default = 0, except = ["ernie55", "glm5next"]}
 max-running.help = "--serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n1 is the same as leaving it out).\nThe slots come from the model's KV pool, made beside one conversation of the\nwhole --max-context, and the batch windows are sized for N: more costs more\nmemory at start. A model of one slot takes no slot flag"
+loop.flag = {value = "PATH", type = "string", models = ["qwen4exp"]}
+loop.help = "load a Looped-Qwen4 MLX sidecar on one card"
+loop.doc = {type = "path", default = "off", text = "Qwen4-35B-A3B loop adapter directory or safetensors file."}
+loop-depth.flag = {value = "N", type = "i64", min = 0, default = 0, models = ["qwen4exp"]}
+loop-depth.help = "passes through the adapted core (2 or 3, default from the adapter)"
+loop-depth.doc = {type = "integer", default = "adapter", text = "Core passes up to the trained depth."}
+loopcd-omega.flag = {value = "F", type = "f64", default = 0.0, models = ["qwen4exp"]}
+loopcd-omega.help = "contrastive guidance weight for the final loop pass"
+loopcd-omega.doc = {type = "number", default = "0", text = "LoopCD guidance weight. Zero turns it off."}
+loopcd-ref.flag = {value = "first|penult", type = "string", default = "first", models = ["qwen4exp"]}
+loopcd-ref.help = "reference pass for loop guidance"
+loopcd-ref.doc = {type = "string", default = "first", text = "Compare to the first or penultimate pass."}
+loopcd-outlier-thresh.flag = {value = "F", type = "f64", default = 8.0, models = ["qwen4exp"]}
+loopcd-outlier-thresh.help = "outlier threshold for loop guidance"
+loopcd-outlier-thresh.doc = {type = "number", default = "8", text = "LoopCD outlier threshold. Zero turns it off."}
 prompt-cache-every.flag = {value = "N", type = "i64", min = 0, default = 16384, models = ["qwen4exp"]}
 prompt-cache-every.help = "--serve: also checkpoint every N fresh prompt tokens (default {default}, 0 = off)"
 prompt-cache-every.doc = {type = "tokens", default = "16384 (`0` = off)", text = "Flash-Next only. Also checkpoint every N freshly read tokens (RAM only)."}

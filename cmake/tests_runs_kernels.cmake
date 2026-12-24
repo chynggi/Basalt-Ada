@@ -427,6 +427,11 @@ target_include_directories(dense_tc_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense_tc_parity PRIVATE model_qwen4exp_kernels ggml_quants ${_gpu_runtime_target})
 basalt_gpu_test(NAME dense_tc_parity COMMAND dense_tc_parity)
 set_tests_properties(dense_tc_parity PROPERTIES SKIP_RETURN_CODE 77)
+# Looped-Qwen4 adapter, virtual layer schedule and CUDA operations
+add_executable(loop_ops_parity tests/models/qwen4exp/kernels/loop_ops_parity.cpp)
+target_include_directories(loop_ops_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(loop_ops_parity PRIVATE model_qwen4exp_kernels kernels core ${_gpu_runtime_target})
+basalt_gpu_test(NAME loop_ops_parity COMMAND loop_ops_parity)
 # the DEC_COMMIT launches against the commit graph's per-layer calls, bitwise (synthetic, GPU; --bench)
 add_executable(dec_commit_parity
     tests/models/qwen4exp/kernels/dec_commit_parity.cpp

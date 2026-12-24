@@ -135,11 +135,11 @@ int main(int argc, char** argv) {
                 }
             }
             const int block = gg.get("museglimmer.dflash.block_size") ? 16 : 0;
-            const int automatic = native && native->b ? 0 : block;
+            const int automatic = (native && native->b) || file.meta().get("stq") ? 0 : block;
             program::CommonOptions o;
             o.model = pack;
             check(!a->finish_flags(o).has_value() && o.spec == automatic && a->planned_spec(o) == automatic,
-                  "native GGUF defaults to plain decode, other packs use the available drafter");
+                  "GGUF and STQ default to plain decode, other packs use the available drafter");
             o.spec = 16, o.spec_given = true;
             check(!a->finish_flags(o).has_value() && o.spec == block && a->planned_spec(o) == block,
                   "explicit --spec 16 uses the drafter when present");

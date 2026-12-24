@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../cli/refusal.hpp"
+#include "../cli/loop_adapter.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -231,6 +232,13 @@ int weights(Context& context) {
         std::string ce;
         if (!cli::load_control_vectors(o, g, cvec_summary, ce)) {
             basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
+            return 2;
+        }
+    }
+    {
+        std::string le;
+        if (!cli::load_loop_adapter(o, g, le)) {
+            basalt::log::error("basalt generate", "loop adapter: %s", le.c_str());
             return 2;
         }
     }
